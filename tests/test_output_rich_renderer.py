@@ -278,8 +278,7 @@ class TestDurableLoopLines:
         assert stream.getvalue() == ""
 
     def test_release_skipped_and_grab_failed_render_as_scan_lines(self) -> None:
-        # No longer the pass case: the flipped producers' events draw the same
-        # detail rows the raw warnings did (bytes pinned in test_scan_parity).
+        # The console draws them as the title's detail rows. Their whole lines are checked in test_output_scan_render.
         renderer, stream = rich_renderer()
 
         feed_renderer(
