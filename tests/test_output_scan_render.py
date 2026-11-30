@@ -11,15 +11,19 @@ rule for diagnostics.
 
 import logging
 
+import pytest
+
 from pearlarr.config import Arr
 from pearlarr.log import LOG_NAME
 from pearlarr.output import (
     Accent,
     Diagnostic,
     GrabAction,
+    GrabFailed,
     GrabStatus,
     GroupLabel,
     ItemStarted,
+    ReleaseSkipped,
     RichRenderer,
     ScanFinished,
     ScanStarted,
@@ -41,12 +45,15 @@ from pearlarr.output.scan_lines import (
     arr_run_summary_lines,
     cap_reached_lines,
     grab_action_lines,
+    grab_failed_lines,
     item_started_lines,
+    release_skipped_lines,
     scan_started_lines,
     title_detail_lines,
     title_header_lines,
     title_row_lines,
 )
+from pearlarr.releases import NO_ANOTHER_TITLES_COUNTS, AnotherTitlesCounts, SkipReason
 
 from .fakes import feed_renderer, plain_lines, rich_renderer
 from .scan_goldens import (
@@ -119,6 +126,12 @@ from .scan_goldens import (
 
 def _as_lines(lines: tuple[ConsoleLine, ...]) -> tuple[Line, ...]:
     return tuple((line.level, line.message, line.payload) for line in lines)
+
+
+def _skip(reason: SkipReason, counts: AnotherTitlesCounts = NO_ANOTHER_TITLES_COUNTS) -> ReleaseSkipped:
+    """GroupA's release at https://x/1 on Nyaa, skipped for `reason`."""
+
+    return ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=reason, url="https://x/1", counts=counts)
 
 
 # --- the pure builders vs. the reporter goldens ---------------------------------------
@@ -201,6 +214,86 @@ class TestBuilders:
             indent=2,
             sep="",
             tail="(re-checked next run)",
+        )
+
+    @pytest.mark.parametrize(
+        ("event", "level", "message"),
+        [
+            pytest.param(
+                _skip(SkipReason.PRIVATE_ONLY),
+                logging.WARNING,
+                "    skipped   GroupA on Nyaa (private-only)",
+                id="private-only",
+            ),
+            pytest.param(
+                _skip(SkipReason.TRACKER_NOT_SELECTED),
+                logging.INFO,
+                "    skipped   https://x/1 (tracker Nyaa not in your selected list)",
+                id="tracker-not-selected",
+            ),
+            pytest.param(
+                _skip(SkipReason.UNSUPPORTED_TRACKER),
+                logging.WARNING,
+                "    skipped   https://x/1 (tracker Nyaa not yet supported)",
+                id="unsupported-tracker",
+            ),
+            pytest.param(
+                _skip(SkipReason.MISNUMBERED),
+                logging.WARNING,
+                "    skipped   https://x/1 (numbering does not match its SeaDex listing)",
+                id="misnumbered",
+            ),
+            pytest.param(
+                _skip(SkipReason.EPISODE_TITLES_CONTRADICT),
+                logging.WARNING,
+                "    skipped   https://x/1 (episode titles contradict its numbers)",
+                id="episode-titles-contradict",
+            ),
+            pytest.param(
+                _skip(SkipReason.PLACED_ELSEWHERE, AnotherTitlesCounts(another_titles=12, unplaced=6)),
+                logging.WARNING,
+                "    skipped   https://x/1 (12 files are another title's, 6 could not be placed)",
+                id="placed-elsewhere-some-unplaced",
+            ),
+            pytest.param(
+                _skip(SkipReason.PLACED_ELSEWHERE, AnotherTitlesCounts(another_titles=1, unplaced=0)),
+                logging.WARNING,
+                "    skipped   https://x/1 (1 file is another title's)",
+                id="placed-elsewhere-one-file",
+            ),
+            pytest.param(
+                _skip(SkipReason.AIRED_ONLY),
+                logging.INFO,
+                "    skipped   https://x/1 (its episodes are not in Sonarr's order of the series)",
+                id="aired-only",
+            ),
+            pytest.param(
+                _skip(SkipReason.PLACEMENT_INPUT_UNREAD),
+                logging.WARNING,
+                "    skipped   https://x/1 (a read the placement needs failed)",
+                id="placement-input-unread",
+            ),
+        ],
+    )
+    def test_a_skipped_release_says_why(self, event: ReleaseSkipped, level: int, message: str) -> None:
+        assert [(line.level, line.message) for line in release_skipped_lines(event)] == [(level, message)]
+
+    def test_a_skipped_release_is_a_yellow_detail_row(self) -> None:
+        (line,) = release_skipped_lines(_skip(SkipReason.PRIVATE_ONLY))
+        assert line.payload == KeyValue(
+            key="skipped", value="GroupA on Nyaa (private-only)", key_width=9, value_style="yellow", indent=2, sep=""
+        )
+
+    def test_a_failed_grab_is_a_yellow_warning_that_retries_next_run(self) -> None:
+        event = GrabFailed(group="GroupA", url="https://x/1", error="tracker down")
+        value = "could not grab https://x/1: tracker down; will retry next run"
+
+        assert _as_lines(grab_failed_lines(event)) == (
+            (
+                logging.WARNING,
+                f"    failed    {value}",
+                KeyValue(key="failed", value=value, key_width=9, value_style="yellow", indent=2, sep=""),
+            ),
         )
 
     def test_grab_actions(self) -> None:
