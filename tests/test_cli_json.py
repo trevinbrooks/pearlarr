@@ -5,8 +5,9 @@ Every subcommand wraps its body in `subcommand_hub`, emitting the same typed eve
 run commands do. With `--json` the JSON renderer writes one envelope line per event
 to stdout (errors included, at level ERROR), stderr stays empty, and the exit
 semantics (the returned bool) are unchanged. The human-output byte-parity is
-pinned in test_cli.py. Here we pin the JSON renderer and that it is
-torn down cleanly after each command (`current_hub()` back to the default).
+pinned in test_cli_cache.py and test_cli_config.py. Here we pin the JSON
+renderer and that it is torn down cleanly after each command (`current_hub()`
+back to the default).
 """
 
 import json
