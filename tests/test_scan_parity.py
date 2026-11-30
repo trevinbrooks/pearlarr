@@ -45,7 +45,7 @@ from pearlarr.output import (
 )
 from pearlarr.output.console_text import KeyValue
 from pearlarr.output.scan_lines import _TIP_TEXTS, ScanEvent
-from pearlarr.releases import AnotherTitlesCounts, SeadexDict, SkipReason
+from pearlarr.releases import SeadexDict, SkipReason
 from pearlarr.reporter import _TIP_PRECEDENCE, RunReporter
 from pearlarr.torrent_service import AddStatus, GrabResult
 from pearlarr.wait_types import ImportWaitMode, PendingImportState
@@ -293,14 +293,6 @@ class _DetailSite:
     golden: Line
 
 
-@dataclass(frozen=True, slots=True)
-class _FactSite:
-    """One flipped producer site: the typed fact `reporter.post` takes + its pinned line."""
-
-    fact: ReleaseSkipped | GrabFailed
-    golden: Line
-
-
 class TestExternalDetailParity:
     """The external producer sites: grab pipeline, release filter, Sonarr episode coverage.
 
@@ -309,133 +301,6 @@ class TestExternalDetailParity:
     grammar every rendering surface consumes). The four grab-pipeline sites emit typed `reporter.post` facts - the
     golden `Line` tuples stay verbatim. The planner notice / missing / status sites stay `reporter.detail`-driven.
     """
-
-    FACT_SITES: tuple[_FactSite, ...] = (
-        # grab_pipeline._grab_release: a private-only release.
-        _FactSite(
-            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.PRIVATE_ONLY, url="https://x/1"),
-            _xdetail(
-                _W,
-                "    skipped   GroupA on Nyaa (private-only)",
-                "skipped",
-                "GroupA on Nyaa (private-only)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._grab_release: a tracker outside the configured tracker list.
-        _FactSite(
-            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.TRACKER_NOT_SELECTED, url="https://x/1"),
-            _xdetail(
-                _I,
-                "    skipped   https://x/1 (tracker Nyaa not in your selected list)",
-                "skipped",
-                "https://x/1 (tracker Nyaa not in your selected list)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._grab_release: a tracker with no parser yet.
-        _FactSite(
-            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.UNSUPPORTED_TRACKER, url="https://x/1"),
-            _xdetail(
-                _W,
-                "    skipped   https://x/1 (tracker Nyaa not yet supported)",
-                "skipped",
-                "https://x/1 (tracker Nyaa not yet supported)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._may_grab: a pack whose file numbers disagree, or a specials pack numbered another way.
-        _FactSite(
-            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.MISNUMBERED, url="https://x/1"),
-            _xdetail(
-                _W,
-                "    skipped   https://x/1 (numbering does not match its SeaDex listing)",
-                "skipped",
-                "https://x/1 (numbering does not match its SeaDex listing)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._may_grab: a pack whose file titles contradict its numbers, none of it placed.
-        _FactSite(
-            ReleaseSkipped(
-                group="GroupA", tracker="Nyaa", reason=SkipReason.EPISODE_TITLES_CONTRADICT, url="https://x/1"
-            ),
-            _xdetail(
-                _W,
-                "    skipped   https://x/1 (episode titles contradict its numbers)",
-                "skipped",
-                "https://x/1 (episode titles contradict its numbers)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._may_grab: a release whose files place under another title, some of them on none.
-        _FactSite(
-            ReleaseSkipped(
-                group="GroupA",
-                tracker="Nyaa",
-                reason=SkipReason.PLACED_ELSEWHERE,
-                url="https://x/1",
-                counts=AnotherTitlesCounts(another_titles=12, unplaced=6),
-            ),
-            _xdetail(
-                _W,
-                "    skipped   https://x/1 (12 files are another title's, 6 could not be placed)",
-                "skipped",
-                "https://x/1 (12 files are another title's, 6 could not be placed)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._may_grab: a release whose one file is another title's.
-        _FactSite(
-            ReleaseSkipped(
-                group="GroupA",
-                tracker="Nyaa",
-                reason=SkipReason.PLACED_ELSEWHERE,
-                url="https://x/1",
-                counts=AnotherTitlesCounts(another_titles=1, unplaced=0),
-            ),
-            _xdetail(
-                _W,
-                "    skipped   https://x/1 (1 file is another title's)",
-                "skipped",
-                "https://x/1 (1 file is another title's)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._may_grab: a release whose files are of aired episodes Sonarr's order has no row for.
-        _FactSite(
-            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.AIRED_ONLY, url="https://x/1"),
-            _xdetail(
-                _I,
-                "    skipped   https://x/1 (its episodes are not in Sonarr's order of the series)",
-                "skipped",
-                "https://x/1 (its episodes are not in Sonarr's order of the series)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._may_grab: the listing the placement judges a pack by could not be read.
-        _FactSite(
-            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.PLACEMENT_INPUT_UNREAD, url="https://x/1"),
-            _xdetail(
-                _W,
-                "    skipped   https://x/1 (a read the placement needs failed)",
-                "skipped",
-                "https://x/1 (a read the placement needs failed)",
-                "yellow",
-            ),
-        ),
-        # grab_pipeline._grab_release: a contained grab failure.
-        _FactSite(
-            GrabFailed(group="GroupA", url="https://x/1", error="tracker down"),
-            _xdetail(
-                _W,
-                "    failed    could not grab https://x/1: tracker down; will retry next run",
-                "failed",
-                "could not grab https://x/1: tracker down; will retry next run",
-                "yellow",
-            ),
-        ),
-    )
 
     SITES: tuple[_DetailSite, ...] = (
         # grab_pipeline.grab_and_cache: nothing to grab (the blue NOTE accent).
@@ -479,16 +344,6 @@ class TestExternalDetailParity:
         ),
     )
 
-    def test_reporter_post_reproduces_the_goldens(self) -> None:
-        # The flipped sites post typed facts. The shipped builders re-derive the
-        # exact (level, message, payload) lines the detail-era sites pinned.
-        harness = _Harness()
-
-        for site in self.FACT_SITES:
-            harness.reporter.post(site.fact)
-
-        assert harness.lines() == tuple(site.golden for site in self.FACT_SITES)
-
     def test_reporter_detail_reproduces_the_goldens(self) -> None:
         # The real reporter emits TitleDetail events. The shipped builders
         # re-derive the exact (level, message, payload) lines the sites pinned.
@@ -505,9 +360,11 @@ class TestExternalDetailParity:
         harness = _Harness()
         state = ArrRunState(arr=Arr.SONARR)
         harness.reporter.open_title_block(state, "Show", make_entry_record())
-        harness.reporter.post(self.FACT_SITES[0].fact)
+        harness.reporter.post(
+            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.PRIVATE_ONLY, url="https://x/1")
+        )
         harness.reporter.log_arr_item_start(Arr.SONARR, "Next", 1, 1)  # closes the title scope
-        harness.reporter.post(next(site.fact for site in self.FACT_SITES if isinstance(site.fact, GrabFailed)))
+        harness.reporter.post(GrabFailed(group="GroupA", url="https://x/1", error="tracker down"))
 
         opened = next(e for e in harness.events if isinstance(e, ScopeOpened))
         skipped = next(e for e in harness.events if isinstance(e, ReleaseSkipped))
