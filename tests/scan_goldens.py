@@ -1,9 +1,8 @@
 # pyright: strict
 """Scan output goldens: each scan event beside the exact lines it prints.
 
-Each `Line` is one `(level, message, payload)` line as the scan line builders make it. Every one was captured by
-running the real `RunReporter`, not worked out by hand. `test_scan_parity` drives the reporter and checks it still
-emits them, and `test_output_scan_render` checks the line builders and the console against the same data.
+Each `Line` is one `(level, message, payload)` line as the scan line builders make it, captured from a real run's
+output, not worked out by hand. `test_output_scan_render` checks the line builders and the console against them.
 """
 
 import logging
@@ -133,12 +132,6 @@ IGNORED_LINES: tuple[Line, ...] = (
     _styled("  ignored     AniList #123", "grey50"),
 )
 
-IGNORED_TITLED_LINES: tuple[Line, ...] = (
-    _blank(),
-    _styled("  ignored     Ignored Show", "grey50"),
-    _detail("    anilist   123", "anilist", "123", style=None),
-)
-
 # --- title headers (row + coverage/link continuation) ---------------------------------
 
 CHECKING_FULL = TitleHeader(
@@ -211,12 +204,6 @@ NO_ENTRY_RESOLVED_DETAIL = TitleDetail(label="anilist", value=StyledValue("42"))
 NO_ENTRY_RESOLVED_LINES: tuple[Line, ...] = (
     _blank(),
     _styled("  no entry    Resolved Title", "grey50"),
-    _detail("    anilist   42", "anilist", "42", style=None),
-)
-
-NO_ENTRY_ARR_TITLE_LINES: tuple[Line, ...] = (
-    _blank(),
-    _styled("  no entry    Arr Title", "grey50"),
     _detail("    anilist   42", "anilist", "42", style=None),
 )
 

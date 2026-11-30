@@ -42,26 +42,14 @@ from pearlarr.arr_strategy import ArrStrategy
 from pearlarr.clock import Clock
 from pearlarr.mappings import TitleMapping
 from pearlarr.output import (
-    ArrRunSummaryReady,
-    CapReached,
     Diagnostic,
     Event,
-    GrabAction,
-    GrabFailed,
-    ItemStarted,
     OutputHub,
-    ReleaseSkipped,
     Renderer,
     RichRenderer,
-    ScanStarted,
     Severity,
-    TitleDetail,
-    TitleHeader,
-    TitleRow,
     install_hub,
 )
-from pearlarr.output.console_lines import ConsoleLine
-from pearlarr.output.scan_lines import scan_event_lines
 from pearlarr.pending_import import PendingImport
 from pearlarr.placement_types import EpisodeIndex, episode_index
 from pearlarr.progress import ProgressCallback
@@ -95,31 +83,6 @@ def plain_lines(stream: io.StringIO) -> list[str]:
     """`plain_text(stream)` split into lines."""
 
     return plain_text(stream).splitlines()
-
-
-# `isinstance` raises on the `ScanEvent` alias. Keep the tuple unannotated so it narrows to exactly `ScanEvent`.
-SCAN_EVENT_TYPES = (
-    ScanStarted,
-    ItemStarted,
-    TitleHeader,
-    TitleDetail,
-    TitleRow,
-    ReleaseSkipped,
-    GrabFailed,
-    GrabAction,
-    CapReached,
-    ArrRunSummaryReady,
-)
-
-
-def scan_lines_from_events(events: Iterable[Event]) -> list[ConsoleLine]:
-    """Re-derive the legacy scan lines a recorded event stream produces."""
-
-    lines: list[ConsoleLine] = []
-    for event in events:
-        if isinstance(event, SCAN_EVENT_TYPES):
-            lines.extend(scan_event_lines(event))
-    return lines
 
 
 def rich_renderer(*, width: int = 100) -> tuple[RichRenderer, io.StringIO]:
