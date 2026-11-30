@@ -32,6 +32,7 @@ from pearlarr.config import (
     QbittorrentSettings,
     SeadexSettings,
     config_permissions_loose,
+    redact_userinfo,
     secret_value,
     write_starter_config,
 )
@@ -100,6 +101,7 @@ class TestLoosePermissions:
         ("mode", "loose"),
         [
             pytest.param(0o644, True, id="readable-by-everyone"),
+            pytest.param(0o640, True, id="readable-by-its-group"),
             pytest.param(0o600, False, id="owner-only"),
         ],
     )
@@ -214,6 +216,7 @@ class TestDefaults:
             pytest.param("imports", "progress_line_interval", 300, id="a-progress-line-every-five-minutes"),
             pytest.param("imports", "import_mode", "auto", id="sonarr-chooses-move-or-copy"),
             pytest.param("imports", "default_quality", None, id="no-default-quality"),
+            pytest.param("imports", "remove_from_queue", True, id="leftover-queue-records-are-removed"),
             pytest.param("notifications", "discord_url", None, id="no-discord-webhook"),
             pytest.param("schedule", "interval_hours", 6.0, id="a-run-every-six-hours"),
             pytest.param("advanced", "sleep_time", 0, id="no-sleep-between-queries"),
@@ -350,6 +353,7 @@ _FLOORS = [
     pytest.param(_Floor("imports", "progress_line_interval", 1, 0), id="imports.progress_line_interval"),
     pytest.param(_Floor("advanced", "sleep_time", 0, -1), id="advanced.sleep_time"),
     pytest.param(_Floor("advanced", "max_torrents_to_add", 0, -1), id="advanced.max_torrents_to_add"),
+    pytest.param(_Floor("advanced", "log_retention_days", 1, 0), id="advanced.log_retention_days"),
     pytest.param(_Floor("mappings", "refresh_days", 0, -1), id="mappings.refresh_days"),
 ]
 
@@ -416,7 +420,7 @@ def test_quoted_anilist_ids_are_read_as_numbers() -> None:
 class TestMappingSources:
     """A mapping source takes false to switch it off. True is refused: a blank source is already downloaded."""
 
-    @pytest.mark.parametrize("source", ["anime_ids"])
+    @pytest.mark.parametrize("source", ["anibridge", "anime_ids", "anime_lists"])
     def test_true_is_refused_by_name(self, source: str) -> None:
         with pytest.raises(ValidationError, match=source):
             AppConfig.model_validate({"mappings": {source: True}})
@@ -439,7 +443,12 @@ class TestQbittorrent:
     @pytest.mark.parametrize(
         "login",
         [
+            pytest.param({"username": "pearlarr", "password": "hunter2"}, id="no-host"),
+            pytest.param({"host": "http://localhost:8080", "password": "hunter2"}, id="no-username"),
             pytest.param({"host": "http://localhost:8080", "username": "pearlarr"}, id="no-password"),
+            pytest.param(
+                {"host": "http://localhost:8080", "username": "pearlarr", "password": ""}, id="empty-password"
+            ),
         ],
     )
     def test_a_login_with_a_part_missing_is_none(self, login: dict[str, str]) -> None:
@@ -532,6 +541,10 @@ class TestSecrets:
         assert secret_value(SecretStr(_DISCORD_WEBHOOK)) == _DISCORD_WEBHOOK
         assert secret_value(None) is None
 
+    def test_a_url_login_is_masked_whole_when_its_password_holds_an_at_sign(self) -> None:
+        masked = redact_userinfo("http://pearlarr:p@ssword@localhost:8989/sonarr")
+        assert masked == "http://REDACTED@localhost:8989/sonarr"
+
 
 class TestSelectionHash:
     """The selection hash moves when a setting that picks releases changes, and with nothing else."""
@@ -564,6 +577,7 @@ class TestSelectionHash:
             pytest.param("discord_url", _DISCORD_WEBHOOK, id="discord_url"),
             pytest.param("download_timeout", 7200, id="download_timeout"),
             pytest.param("max_torrents_to_add", 1, id="max_torrents_to_add"),
+            pytest.param("import_wait_mode", "deferred", id="wait_mode"),
         ],
     )
     def test_a_setting_outside_selection_leaves_the_hash_alone(self, setting: str, value: Json) -> None:
