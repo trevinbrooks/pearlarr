@@ -49,6 +49,7 @@ from .title_check_builders import (
     EP1,
     EP2,
     GRAB_FILES,
+    GRAB_PARSES,
     GRAB_URL,
     SERIES_7,
     SERIES_7_DVD,
@@ -65,11 +66,22 @@ from .title_check_builders import (
 _STAMP = "2026-01-01 00:00:00"
 
 
+def _one_torrent_each(files_by_group: Mapping[str, tuple[str, ...]]) -> SeadexDict:
+    """SeaDex's listing of one torrent from each group, of the files `files_by_group` gives it."""
+
+    listing: SeadexDict = {}
+    for n, (group, files) in enumerate(files_by_group.items(), start=1):
+        url = f"https://nyaa.si/{n}"
+        torrent = make_release(url=url, infohash=f"h{n}", files=list(files), size=[1000] * len(files))
+        listing[group] = rg_group({url: torrent})
+    return listing
+
+
 class TestSonarrCheckTitleBeforeTheGrab:
     """A series' check stops before the grab when there is nothing to grab.
 
     No SeaDex entry, no episodes, only unmonitored episodes or no pick left stops the title. The window's missing
-    episodes are shown.
+    episodes are shown. An interactive run asks which group to grab only of groups whose files share an episode.
     """
 
     def test_sonarr_title_with_no_seadex_entry_grabs_nothing_and_owes_no_pause(self) -> None:
@@ -135,6 +147,28 @@ class TestSonarrCheckTitleBeforeTheGrab:
 
         strat.check_title(SERIES_7, 5, TitleMapping(anilist_id=5))
         assert run.missing_episodes == ["S01 E02"]
+
+    @pytest.mark.parametrize(
+        ("interactive", "files_by_group", "prompts"),
+        [
+            pytest.param(True, {"MTBB": GRAB_FILES, "Okay-Subs": GRAB_FILES}, 1, id="groups-on-the-same-episodes"),
+            # As a season's two cours listed under two groups: neither torrent holds an episode of the other's.
+            pytest.param(
+                True, {"MTBB": GRAB_FILES[:1], "Okay-Subs": GRAB_FILES[1:]}, 0, id="groups-on-different-episodes"
+            ),
+            pytest.param(False, {"MTBB": GRAB_FILES, "Okay-Subs": GRAB_FILES}, 0, id="not-interactive"),
+        ],
+    )
+    def test_only_an_interactive_run_asks_which_of_two_groups_on_the_same_episodes_to_grab(
+        self, interactive: bool, files_by_group: Mapping[str, tuple[str, ...]], prompts: int
+    ) -> None:
+        run = FakeRunServices(prologue_entry=make_entry_record(), seadex_dict=_one_torrent_each(files_by_group))
+        sonarr = FakeSonarrClient(episodes=[EP1, EP2], parse_fn=GRAB_PARSES.get)
+        strat = SonarrStrategy(make_run_deps(config=make_config(interactive=interactive)), run, sonarr_client=sonarr)
+
+        strat.check_title(SERIES_7, 5, TitleMapping(anilist_id=5))
+
+        assert len(run.interactive_calls) == prompts
 
     def test_sonarr_all_invalid_selection_routes_to_shared_stop(self) -> None:
         # The interactive pick rejected every token: the strategy must route to
