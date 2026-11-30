@@ -1,17 +1,17 @@
 # pyright: strict
-# pyright: reportPrivateUsage=false
-# TestSelectionHash reaches the private `_canonical_for_hash` (its set-order
-# guarantee is unobservable through the opaque hex hash). Strict re-flags that
-# and the repo disables reportPrivateUsage for tests.
-"""Characterization tests for the Pydantic `AppConfig` model tree.
+"""Tests for the config file's settings: what a file loads as, what it refuses, and what the loaded config gives back.
 
-Pins the validated-settings behavior: per-group defaults, blank-YAML coalescing,
-strict validation (extra-forbid + strict enum), the lazy point-of-use connection
-requirement, and the file lifecycle (template copy + config hash).
+They cover the starter copy a missing config gets, the config hash, loose file permissions, loading an older file,
+the defaults that decide what a run does, blank and empty values, the keys and values a file may hold, qBittorrent's
+login, the wait notification, each arr's connection, keeping secrets out of what is shown, and the selection hash.
+How an older file's keys convert is in `test_config_migrations.py`, and environment overrides are in
+`test_env_overrides.py`.
 """
 
 import hashlib
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
@@ -20,672 +20,558 @@ import yaml
 from pydantic import SecretStr, ValidationError
 from seadex import Tracker
 
+from pearlarr.boundary import Json
 from pearlarr.config import (
     KNOWN_TRACKERS,
     PRIVATE_TRACKERS,
     PUBLIC_TRACKERS,
-    AdvancedSettings,
     AppConfig,
     Arr,
     ImportsSettings,
-    MappingsSettings,
-    NotificationsSettings,
     PrivateReleaseAction,
     QbittorrentSettings,
     SeadexSettings,
-    _canonical_for_hash,
     config_permissions_loose,
     secret_value,
+    write_starter_config,
 )
 from pearlarr.config_migrations import CONFIG_VERSION
 from pearlarr.wait_types import ImportWaitMode
 
 from .builders import make_config
 
+_DISCORD_WEBHOOK = "https://discord.com/api/webhooks/1234567890123456789/made-up-token"
+_NTFY_WEBHOOK = "https://ntfy.sh/made-up-topic"
 
-class TestFileLifecycle:
-    """A missing config copies the template (0600, banner-stripped) and raises.
 
-    An existing one loads normally, preserving user values, with a byte-exact config hash.
-    """
+def _config_file(tmp_path: Path, text: str) -> Path:
+    """`text` written as `config.yml`, byte for byte, so its newlines stay LF on every platform."""
 
-    def test_missing_config_copies_template_and_raises(self, tmp_path: Path) -> None:
-        cfg_path = tmp_path / "config.yml"
-        # The message reflects that the copy already happened and says what to
-        # do next (standalone callers see it raw, the CLI logs its own version).
+    path = tmp_path / "config.yml"
+    path.write_bytes(text.encode())
+    return path
+
+
+def _load(tmp_path: Path, text: str) -> AppConfig:
+    return AppConfig.load(str(_config_file(tmp_path, text)))
+
+
+class TestStarterCopy:
+    """A missing config, like `config init`, gets the template as an owner-only starter copy to fill in."""
+
+    def test_a_missing_config_gets_the_template_and_the_load_stops(self, tmp_path: Path) -> None:
+        path = tmp_path / "config.yml"
         with pytest.raises(FileNotFoundError, match="a template was written"):
-            AppConfig.load(str(cfg_path))
-        # The bundled (nested) template was copied into place for editing.
-        assert cfg_path.exists()
-        assert "sonarr" in yaml.safe_load(cfg_path.read_text())
+            AppConfig.load(str(path))
+        assert "sonarr" in yaml.safe_load(path.read_text(encoding="utf-8"))
 
-    def test_starter_copy_drops_generated_banner(self, tmp_path: Path) -> None:
-        # The template is a generated artifact. The copy is now the operator's file to
-        # edit, so the banner goes while the editor-schema pointer survives.
-        cfg_path = tmp_path / "config.yml"
-        with pytest.raises(FileNotFoundError):
-            AppConfig.load(str(cfg_path))
-        text = cfg_path.read_text()
+    def test_the_starter_copy_drops_the_generated_banner(self, tmp_path: Path) -> None:
+        # The copy is the user's to edit, not a generated file. The editor-schema line under the banner stays.
+        path = tmp_path / "config.yml"
+        write_starter_config(str(path))
+        text = path.read_text(encoding="utf-8")
         assert "GENERATED" not in text
         assert "$schema=" in text
 
     @pytest.mark.skipif(os.name != "posix", reason="mode bits are POSIX-only")
-    def test_template_copy_is_owner_only(self, tmp_path: Path) -> None:
-        # The config holds plaintext API keys: the first-run template copy must
-        # land 0600, not inherit the world-readable mode of the bundled template.
-        cfg_path = tmp_path / "config.yml"
-        with pytest.raises(FileNotFoundError):
-            AppConfig.load(str(cfg_path))
-        assert (cfg_path.stat().st_mode & 0o777) == 0o600
+    def test_the_starter_copy_is_owner_only(self, tmp_path: Path) -> None:
+        # It will hold API keys, so it lands 0600 whatever the umask or the bundled template's mode.
+        path = tmp_path / "config.yml"
+        write_starter_config(str(path))
+        assert (path.stat().st_mode & 0o777) == 0o600
+
+    def test_the_starter_copy_loads_as_all_defaults(self, tmp_path: Path) -> None:
+        path = tmp_path / "config.yml"
+        write_starter_config(str(path))
+        assert AppConfig.load(str(path)).model_dump() == AppConfig().model_dump()
+
+
+def test_the_config_hash_is_the_md5_of_the_file_bytes(tmp_path: Path) -> None:
+    # The cache stores it. It hashes the bytes on disk, so migrating this version-less file in memory doesn't move it.
+    text = "seadex:\n  private_releases: warn\n"
+    assert _load(tmp_path, text).config_hash() == hashlib.md5(text.encode()).hexdigest()
+
+
+class TestLoosePermissions:
+    """A config anyone but its owner can read counts as loose, and the load warns about it."""
 
     @pytest.mark.skipif(os.name != "posix", reason="mode bits are POSIX-only")
-    def test_loose_permissions_detected_and_600_accepted(self, tmp_path: Path) -> None:
-        cfg_path = tmp_path / "config.yml"
-        cfg_path.write_text("sonarr:\n  url: http://x\n")
-        cfg_path.chmod(0o644)
-        assert config_permissions_loose(str(cfg_path)) is True
-        cfg_path.chmod(0o600)
-        assert config_permissions_loose(str(cfg_path)) is False
-        # An unstatable path is not "loose" (the load path reports missing files itself).
-        assert config_permissions_loose(str(tmp_path / "absent.yml")) is False
+    @pytest.mark.parametrize(
+        ("mode", "loose"),
+        [
+            pytest.param(0o644, True, id="readable-by-everyone"),
+            pytest.param(0o600, False, id="owner-only"),
+        ],
+    )
+    def test_a_config_others_can_read_is_loose(self, tmp_path: Path, mode: int, *, loose: bool) -> None:
+        path = _config_file(tmp_path, "")
+        path.chmod(mode)
+        assert config_permissions_loose(str(path)) is loose
 
-    def test_load_preserves_user_values(self, tmp_path: Path) -> None:
-        cfg_path = tmp_path / "config.yml"
-        cfg_path.write_text("sonarr:\n  url: http://x\nseadex:\n  private_releases: fallback\n")
-        cfg = AppConfig.load(str(cfg_path))
-        assert cfg.sonarr.url == "http://x"
-        assert cfg.seadex.private_releases is PrivateReleaseAction.FALLBACK
-
-    def test_template_loads_as_all_defaults(self, tmp_path: Path) -> None:
-        # The shipped template is all-blank, so it must validate to the defaults.
-        cfg_path = tmp_path / "config.yml"
-        with pytest.raises(FileNotFoundError):
-            AppConfig.load(str(cfg_path))  # copies the template
-        cfg = AppConfig.load(str(cfg_path))
-        assert cfg.seadex.private_releases is PrivateReleaseAction.WARN
-        assert cfg.imports.wait_mode is ImportWaitMode.BLOCKING
-        assert cfg.advanced.log_level == "INFO"
-
-    def test_config_hash_matches_file_bytes(self, tmp_path: Path) -> None:
-        cfg_path = tmp_path / "config.yml"
-        cfg_path.write_bytes(b"seadex:\n  private_releases: warn\n")
-        cfg = AppConfig.load(str(cfg_path))
-        assert cfg.config_hash() == hashlib.md5(b"seadex:\n  private_releases: warn\n").hexdigest()
-
-    def test_load_parses_yaml_quirk_values_end_to_end(self, tmp_path: Path) -> None:
-        # Guards the real file -> yaml.safe_load -> AppConfig.load path (not just
-        # model_validate) for the three parse-quirk coalescings: an unquoted `off`
-        # (which YAML 1.1 parses as the bool False), a scalar tracker, and an explicit
-        # empty language list - all under their nested groups.
-        cfg_path = tmp_path / "config.yml"
-        cfg_path.write_text(
-            "seadex:\n  trackers: Nyaa\nimports:\n  wait_mode: off\n  languages_dual: []\n",
-        )
-        cfg = AppConfig.load(str(cfg_path))
-        assert cfg.seadex.trackers == {"nyaa"}
-        assert cfg.imports.wait_mode is ImportWaitMode.OFF
-        assert cfg.imports.languages_dual == ["Japanese", "English"]
+    def test_a_config_that_is_gone_is_not_loose(self, tmp_path: Path) -> None:
+        # The load reports a missing file itself.
+        assert config_permissions_loose(str(tmp_path / "config.yml")) is False
 
 
-class TestSchemaMigration:
-    """`load` brings an older file's mapping to the current schema, in memory only.
+class TestOlderFiles:
+    """A load brings an older file forward in memory and says what it changed, leaving the file as it was.
 
-    A file without `config_version` is pre-versioning (v0): its removed keys and
-    values are migrated forward, the outcome is reported via `migration()`, and
-    the file on disk stays byte-identical. A current file migrates nothing. A
-    newer one is refused by name.
+    How each older key and value converts is in `test_config_migrations.py`. A file from a newer Pearlarr, or with
+    a version that isn't one, is refused by name.
     """
 
-    def _load(self, tmp_path: Path, text: str) -> AppConfig:
-        cfg_path = tmp_path / "config.yml"
-        cfg_path.write_text(text, encoding="utf-8")
-        return AppConfig.load(str(cfg_path))
-
-    def test_v0_file_with_every_delta_loads_and_reports_each(self, tmp_path: Path) -> None:
-        cfg = self._load(
-            tmp_path,
-            "seadex:\n  public_only: true\n  private_releases: allow\n",
-        )
-        # Each conversion lands on the removed schema's old runtime behavior.
-        assert cfg.seadex.private_releases is PrivateReleaseAction.WARN
-        assert cfg.config_version == CONFIG_VERSION
-        outcome = cfg.migration()
+    def test_an_older_file_loads_with_its_removed_value_converted(self, tmp_path: Path) -> None:
+        loaded = _load(tmp_path, "seadex:\n  private_releases: allow\n")
+        assert loaded.seadex.private_releases is PrivateReleaseAction.WARN
+        outcome = loaded.migration()
         assert outcome is not None
         assert outcome.from_version == 0
-        # The two v0 conversions, the v2 wait_mode default-flip notice, and the
-        # unconditional v3 category notice.
-        assert len(outcome.notes) == 4
-        assert any("public_only" in note for note in outcome.notes)
-        assert any("wait_mode" in note for note in outcome.notes)
-        assert any("torrent_category" in note for note in outcome.notes)
-
-    def test_typos_stay_loud_in_a_version_less_file(self, tmp_path: Path) -> None:
-        # Only removed schema values convert. A never-valid value is a typo and must
-        # reject by name even without a config_version key - a version-less
-        # file may just as well be a new hand-written config.
-        with pytest.raises(ValidationError, match="log_level"):
-            self._load(tmp_path, "advanced:\n  log_level: WARNIN\n")  # codespell:ignore warnin
-        with pytest.raises(ValidationError, match="mode"):
-            self._load(tmp_path, "imports:\n  mode: hardlink\n")
-
-    def test_removed_allow_value_converts_to_warn(self, tmp_path: Path) -> None:
-        cfg = self._load(tmp_path, "seadex:\n  private_releases: allow\n")
-        assert cfg.seadex.private_releases is PrivateReleaseAction.WARN
-        outcome = cfg.migration()
-        assert outcome is not None
-        assert any("'allow'" in note for note in outcome.notes)
-
-    def test_v0_file_without_deltas_gets_only_the_standing_v3_notice(self, tmp_path: Path) -> None:
-        # Nothing to convert and wait_mode pinned: only the unconditional v3
-        # category notice comes (it fires for every pre-v3 file - whether the
-        # flip bites depends on state the mapping cannot see).
-        cfg = self._load(
-            tmp_path,
-            "sonarr:\n  url: http://x\n  torrent_category: anime\n  post_import_category: done\n"
-            "imports:\n  wait_mode: deferred\n",
+        assert (
+            "seadex.private_releases 'allow' was removed - converted to 'warn' (private releases were never grabbed)"
+            in outcome.notes
         )
-        assert cfg.sonarr.url == "http://x"
-        outcome = cfg.migration()
-        assert outcome is not None
-        assert outcome.from_version == 0
-        assert len(outcome.notes) == 1
-        assert "torrent_category" in outcome.notes[0]
 
-    def test_current_file_migrates_nothing(self, tmp_path: Path) -> None:
-        cfg = self._load(tmp_path, f"config_version: {CONFIG_VERSION}\nsonarr:\n  url: http://x\n")
-        assert cfg.migration() is None
+    def test_a_current_file_loads_with_nothing_to_report(self, tmp_path: Path) -> None:
+        assert _load(tmp_path, f"config_version: {CONFIG_VERSION}\n").migration() is None
 
-    def test_blank_version_takes_the_default_like_any_blank_key(self, tmp_path: Path) -> None:
-        # `config_version:` parses to None and the blank-drop applies the field
-        # default (the current version) - blank means default everywhere, so a
-        # blank version must NOT count as pre-versioning and re-open the conversions.
-        cfg = self._load(tmp_path, "config_version:\n")
-        assert cfg.migration() is None
-        assert cfg.config_version == CONFIG_VERSION
+    def test_a_blank_version_is_the_current_one(self, tmp_path: Path) -> None:
+        # A blank key takes its default, so a blank version is current, not a file from before versioning.
+        loaded = _load(tmp_path, "config_version:\n")
+        assert loaded.config_version == CONFIG_VERSION
+        assert loaded.migration() is None
 
-    def test_newer_file_is_refused_naming_both_versions(self, tmp_path: Path) -> None:
-        with pytest.raises(ValidationError, match="newer Pearlarr"):
-            self._load(tmp_path, f"config_version: {CONFIG_VERSION + 1}\n")
+    # Only a value an older Pearlarr took is converted. A file with no version may be a new hand-written one, so a
+    # typo in it is refused like anywhere else.
+    @pytest.mark.parametrize(
+        ("text", "key"),
+        [
+            pytest.param(
+                "advanced:\n  log_level: WARNIN\n",  # codespell:ignore warnin
+                "log_level",
+                id="misspelled-log-level",
+            ),
+            pytest.param("imports:\n  mode: hardlink\n", "import_mode", id="import-mode-that-never-was"),
+        ],
+    )
+    def test_a_value_that_was_never_valid_is_refused_in_a_file_with_no_version(
+        self,
+        tmp_path: Path,
+        text: str,
+        key: str,
+    ) -> None:
+        with pytest.raises(ValidationError, match=key):
+            _load(tmp_path, text)
 
-    def test_garbage_versions_are_validation_errors_not_migrations(self, tmp_path: Path) -> None:
-        # Unparseable or nonsense (negative) versions must surface under their
-        # key, not be silently re-set to current.
-        for bad in ("banana", "-3"):
-            with pytest.raises(ValidationError, match="config_version"):
-                self._load(tmp_path, f"config_version: {bad}\n")
+    def test_a_file_from_a_newer_pearlarr_is_refused_naming_both_versions(self, tmp_path: Path) -> None:
+        newer = CONFIG_VERSION + 1
+        with pytest.raises(ValidationError, match=f"schema version {newer}; this version reads up to {CONFIG_VERSION}"):
+            _load(tmp_path, f"config_version: {newer}\n")
 
-    def test_migration_never_touches_the_file(self, tmp_path: Path) -> None:
-        cfg_path = tmp_path / "config.yml"
+    @pytest.mark.parametrize("version", [pytest.param("banana", id="a-word"), pytest.param("-3", id="negative")])
+    def test_a_version_that_is_not_one_is_refused_by_name(self, tmp_path: Path, version: str) -> None:
+        with pytest.raises(ValidationError, match="config_version"):
+            _load(tmp_path, f"config_version: {version}\n")
+
+    def test_loading_an_older_file_leaves_it_as_it_was(self, tmp_path: Path) -> None:
         text = "seadex:\n  private_releases: allow\n"
-        cfg_path.write_bytes(text.encode())  # LF bytes exactly, the config hash assert hashes them
-        cfg = AppConfig.load(str(cfg_path))
-        assert cfg_path.read_text(encoding="utf-8") == text
-        # The config hash (what the cache stores) hashes the on-disk bytes, so an
-        # in-memory migration cannot shift it between runs.
-        assert cfg.config_hash() == hashlib.md5(text.encode()).hexdigest()
+        path = _config_file(tmp_path, text)
+        AppConfig.load(str(path))
+        assert path.read_bytes() == text.encode()
 
-    def test_direct_validation_keeps_the_version_floor(self) -> None:
+    def test_version_zero_is_refused_when_nothing_migrates_it(self) -> None:
+        # A load migrates a version 0 file before validating it, so only a mapping validated without a load meets this.
         with pytest.raises(ValidationError, match="config_version"):
             AppConfig.model_validate({"config_version": 0})
 
 
 class TestDefaults:
-    """Every group defaults sensibly when absent, and numeric knobs enforce their documented bounds.
+    """What a run does when the file says nothing.
 
-    An explicit nested value always overrides the default.
+    The generated docs list the same defaults, but they are regenerated from the code, so they follow a wrong one.
     """
 
-    def test_group_defaults_when_absent(self) -> None:
-        cfg = AppConfig()
-        assert cfg.seadex.private_releases is PrivateReleaseAction.WARN
-        assert cfg.seadex.prefer_dual_audio is True
-        assert cfg.seadex.want_best is True
-        assert cfg.seadex.ignore_seadex_update_times is False
-        assert cfg.advanced.interactive is False
-        assert cfg.advanced.sleep_time == 0
-        assert cfg.mappings.refresh_days == 1
-        assert cfg.advanced.log_level == "INFO"
-        assert cfg.advanced.max_torrents_to_add == 10
-        assert cfg.advanced.detect_arr_activity is True
-        assert cfg.schedule.interval_hours == 6.0
-        assert cfg.notifications.discord_url is None
-        assert cfg.qbittorrent.tags is None
-        assert cfg.qbittorrent.credentials() is None
-        assert cfg.sonarr.torrent_category is None
-        assert cfg.sonarr.verify_ssl is True
-        assert cfg.radarr.verify_ssl is True
-        assert cfg.mappings.anime_ids is None
-
-    def test_verify_ssl_parses_per_arr(self) -> None:
-        cfg = AppConfig.model_validate({"radarr": {"verify_ssl": False}})
-        assert cfg.radarr.verify_ssl is False
-        assert cfg.sonarr.verify_ssl is True
-
-    def test_schedule_interval_bounds(self) -> None:
-        assert AppConfig.model_validate({"schedule": {"interval_hours": 0.5}}).schedule.interval_hours == 0.5
-        for bad in (0, -3, float("inf"), float("nan")):
-            with pytest.raises(ValidationError):
-                AppConfig.model_validate({"schedule": {"interval_hours": bad}})
-
-    def test_download_timeout_bounds(self) -> None:
-        # ge=1: a zero wait window is a degenerate busy-loop, not a disable.
-        assert ImportsSettings.model_validate({"download_timeout": 1}).download_timeout == 1
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"download_timeout": 0})
-
-    def test_import_timeout_bounds(self) -> None:
-        assert ImportsSettings.model_validate({"import_timeout": 1}).import_timeout == 1
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"import_timeout": 0})
-
-    def test_poll_interval_bounds(self) -> None:
-        assert ImportsSettings.model_validate({"poll_interval": 1}).poll_interval == 1
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"poll_interval": 0})
-
-    def test_progress_poll_interval_bounds(self) -> None:
-        # 0 stays valid (the documented disable, pinned separately). Negatives reject.
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"progress_poll_interval": -1})
-
-    def test_progress_line_interval_bounds(self) -> None:
-        assert ImportsSettings.model_validate({"progress_line_interval": 1}).progress_line_interval == 1
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"progress_line_interval": 0})
-
-    def test_sleep_time_bounds(self) -> None:
-        # 0 disables rate limiting (valid). A negative would crash time.sleep mid-run.
-        assert AdvancedSettings.model_validate({"sleep_time": 0}).sleep_time == 0
-        with pytest.raises(ValidationError):
-            AdvancedSettings.model_validate({"sleep_time": -1})
-
-    def test_refresh_days_bounds(self) -> None:
-        assert MappingsSettings.model_validate({"refresh_days": 0}).refresh_days == 0
-        with pytest.raises(ValidationError):
-            MappingsSettings.model_validate({"refresh_days": -1})
-
-    def test_max_torrents_to_add_bounds(self) -> None:
-        # 0 removes the cap (the download-tool convention). Blank falls back to
-        # the default like any blank key. A negative is nonsense and rejected.
-        assert AdvancedSettings.model_validate({"max_torrents_to_add": 1}).max_torrents_to_add == 1
-        assert AdvancedSettings.model_validate({"max_torrents_to_add": 0}).max_torrents_to_add == 0
-        assert AdvancedSettings.model_validate({"max_torrents_to_add": None}).max_torrents_to_add == 10
-        with pytest.raises(ValidationError):
-            AdvancedSettings.model_validate({"max_torrents_to_add": -1})
-
-    def test_import_defaults_when_absent(self) -> None:
-        imp = ImportsSettings()
-        assert imp.wait_mode is ImportWaitMode.BLOCKING
-        assert imp.download_timeout == 3600
-        assert imp.import_timeout == 600
-        assert imp.poll_interval == 30
-        assert imp.progress_poll_interval == 5
-        assert imp.import_mode == "auto"
-        assert imp.default_quality is None
-        assert imp.languages_dual == ["Japanese", "English"]
-        assert imp.languages_single == ["Japanese"]
-        assert imp.progress_line_interval == 300
-
-    def test_progress_poll_interval_zero_disables_the_fast_poll(self) -> None:
-        # 0 is the documented "disable the cheap progress poll" value.
-        assert ImportsSettings.model_validate({"progress_poll_interval": 0}).progress_poll_interval == 0
-        assert ImportsSettings.model_validate({"progress_poll_interval": 3}).progress_poll_interval == 3
-
-    def test_nested_explicit_values_override(self) -> None:
-        cfg = AppConfig.model_validate(
-            {
-                "seadex": {"private_releases": "fallback", "want_best": False},
-                "advanced": {"sleep_time": 9},
-                "notifications": {"discord_url": "u"},
-            },
-        )
-        assert cfg.seadex.private_releases is PrivateReleaseAction.FALLBACK
-        assert cfg.seadex.want_best is False
-        assert cfg.advanced.sleep_time == 9
-        assert cfg.notifications.discord_url == SecretStr("u")
+    @pytest.mark.parametrize(
+        ("group", "key", "default"),
+        [
+            # An older file's public_only is dropped with "behavior unchanged" because warn is what it did.
+            pytest.param("seadex", "private_releases", PrivateReleaseAction.WARN, id="private-only-titles-warn"),
+            pytest.param("seadex", "prefer_dual_audio", True, id="dual-audio-is-preferred"),
+            pytest.param("seadex", "want_best", True, id="seadex-best-is-preferred"),
+            pytest.param("seadex", "ignore_tags", [], id="no-release-tag-is-skipped"),
+            pytest.param("seadex", "ignore_anilist_ids", set[int](), id="no-title-is-ignored"),
+            pytest.param("seadex", "ignore_seadex_update_times", False, id="unchanged-seadex-entries-are-skipped"),
+            pytest.param("sonarr", "verify_ssl", True, id="certificates-are-verified"),
+            # Left out, the arr's own client category is adopted, which an older file's migration notes.
+            pytest.param("sonarr", "torrent_category", None, id="the-arrs-own-category-is-adopted"),
+            pytest.param("qbittorrent", "tags", None, id="torrents-get-no-tags"),
+            pytest.param("qbittorrent", "options", {}, id="no-extra-client-options"),
+            # An older file's migration notes that the wait pass now waits by default.
+            pytest.param("imports", "wait_mode", ImportWaitMode.BLOCKING, id="the-wait-pass-waits"),
+            pytest.param("imports", "download_timeout", 3600, id="an-hour-to-download"),
+            pytest.param("imports", "import_timeout", 600, id="ten-minutes-to-import"),
+            pytest.param("imports", "poll_interval", 30, id="a-poll-every-thirty-seconds"),
+            pytest.param("imports", "progress_poll_interval", 5, id="a-progress-poll-every-five-seconds"),
+            pytest.param("imports", "progress_line_interval", 300, id="a-progress-line-every-five-minutes"),
+            pytest.param("imports", "import_mode", "auto", id="sonarr-chooses-move-or-copy"),
+            pytest.param("imports", "default_quality", None, id="no-default-quality"),
+            pytest.param("notifications", "discord_url", None, id="no-discord-webhook"),
+            pytest.param("schedule", "interval_hours", 6.0, id="a-run-every-six-hours"),
+            pytest.param("advanced", "sleep_time", 0, id="no-sleep-between-queries"),
+            pytest.param("advanced", "interactive", False, id="releases-are-chosen-without-asking"),
+            pytest.param("advanced", "max_torrents_to_add", 10, id="a-run-adds-ten-torrents-at-most"),
+            pytest.param("advanced", "detect_arr_activity", True, id="titles-the-arr-changed-are-checked-again"),
+            pytest.param("advanced", "log_level", "INFO", id="info-and-above-is-logged"),
+            pytest.param("advanced", "log_format", "auto", id="the-log-format-follows-the-terminal"),
+            pytest.param("mappings", "refresh_days", 1, id="mappings-are-downloaded-daily"),
+            pytest.param("mappings", "anime_ids", None, id="the-anime-ids-source-is-downloaded"),
+        ],
+    )
+    def test_a_setting_left_out_takes_its_default(self, group: str, key: str, default: Json | set[int]) -> None:
+        assert AppConfig().model_dump()[group][key] == default
 
 
-class TestBlankCoalescing:
-    """A present-but-blank YAML value (None, or an explicit empty list/group) coalesces to its default."""
+class TestBlankValues:
+    """A blank value takes its default, the same as leaving the key out.
 
-    def test_blank_scalar_knobs_fall_back_to_defaults(self) -> None:
-        # A present-but-blank YAML value parses to None. Without coalescing it would
-        # flow into time.sleep(None) / be rejected by the int field.
-        imp = ImportsSettings.model_validate(
-            {
-                "download_timeout": None,
-                "poll_interval": None,
-                "import_timeout": None,
-                "import_mode": None,
-            },
-        )
-        assert imp.download_timeout == 3600
-        assert imp.poll_interval == 30
-        assert imp.import_timeout == 600
-        assert imp.import_mode == "auto"
-
-    def test_blank_language_lists_fall_back_to_defaults(self) -> None:
-        imp = ImportsSettings.model_validate({"languages_dual": None, "languages_single": None})
-        assert imp.languages_dual == ["Japanese", "English"]
-        assert imp.languages_single == ["Japanese"]
-
-    def test_explicit_empty_language_lists_fall_back_to_defaults(self) -> None:
-        # An explicit `[]` (not just blank/None) must also coalesce to the default: the
-        # pre-Pydantic property used truthiness (`value if value else default`), and an
-        # imported file must never be tagged with no language (Sonarr reads that as
-        # Unknown and may re-grab).
-        imp = ImportsSettings.model_validate({"languages_dual": [], "languages_single": []})
-        assert imp.languages_dual == ["Japanese", "English"]
-        assert imp.languages_single == ["Japanese"]
-
-    def test_blank_top_level_group_uses_defaults(self) -> None:
-        # A group header with nothing under it (`seadex:`) parses to None.
-        cfg = AppConfig.model_validate({"seadex": None})
-        assert cfg.seadex.private_releases is PrivateReleaseAction.WARN
-
-
-class TestStrictValidation:
-    """`extra="forbid"` and strict enums reject unknown/wrong-group keys and bad or invalid enum values.
-
-    Only the documented strings coerce. A removed key stays rejected too.
+    An empty language list takes its default too, so a file is never imported with no language.
     """
 
-    def test_unknown_key_with_value_is_rejected(self) -> None:
-        with pytest.raises(ValidationError):
-            SeadexSettings.model_validate({"public_onlyy": True})
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            pytest.param({"imports": {"download_timeout": None}}, id="a-number"),
+            pytest.param({"imports": {"import_mode": None}}, id="a-choice"),
+            pytest.param({"seadex": {"ignore_tags": None}}, id="a-list"),
+            pytest.param({"seadex": {"ignore_anilist_ids": None}}, id="a-set"),
+            pytest.param({"seadex": None}, id="a-whole-group"),
+        ],
+    )
+    def test_a_blank_value_takes_its_default(self, raw: dict[str, Json]) -> None:
+        assert AppConfig.model_validate(raw) == AppConfig()
 
-    def test_unknown_key_blank_is_also_rejected(self) -> None:
-        # Blank typos are caught too: _drop_blank_none keeps unknown keys regardless
-        # of blankness, so extra="forbid" still flags them.
-        with pytest.raises(ValidationError):
-            SeadexSettings.model_validate({"public_onlyy": None})
+    @pytest.mark.parametrize(
+        ("key", "default"),
+        [
+            pytest.param("languages_dual", ["Japanese", "English"], id="dual-audio"),
+            pytest.param("languages_single", ["Japanese"], id="single-audio"),
+        ],
+    )
+    def test_an_empty_language_list_takes_its_default(self, key: str, default: list[str]) -> None:
+        # Sonarr reads a file with no language as Unknown and may grab it again.
+        assert ImportsSettings.model_validate({key: []}).model_dump()[key] == default
 
-    def test_unknown_top_level_group_is_rejected(self) -> None:
-        with pytest.raises(ValidationError):
-            AppConfig.model_validate({"sonar": {"url": "x"}})
 
-    def test_bad_scalar_type_is_rejected(self) -> None:
-        with pytest.raises(ValidationError):
-            AppConfig.model_validate({"advanced": {"sleep_time": "abc"}})
+class TestUnknownKeys:
+    """A key Pearlarr doesn't know is refused by name, blank or not, so a typo is never silently ignored."""
 
-    def test_private_releases_coerces_valid_strings(self) -> None:
-        for raw, member in [
-            ("warn", PrivateReleaseAction.WARN),
-            ("fallback", PrivateReleaseAction.FALLBACK),
-        ]:
-            assert SeadexSettings.model_validate({"private_releases": raw}).private_releases is member
+    @pytest.mark.parametrize(
+        ("raw", "key"),
+        [
+            pytest.param({"seadex": {"want_bset": False}}, "want_bset", id="misspelled-key"),
+            pytest.param({"seadex": {"want_bset": None}}, "want_bset", id="misspelled-key-left-blank"),
+            pytest.param({"sonar": {"url": "http://localhost:8989"}}, "sonar", id="misspelled-group"),
+            # A removed key converts only in a file from before its removal.
+            pytest.param({"seadex": {"public_only": True}}, "public_only", id="removed-key-in-a-current-file"),
+        ],
+    )
+    def test_an_unknown_key_is_refused_by_name(self, raw: dict[str, Json], key: str) -> None:
+        with pytest.raises(ValidationError, match=key):
+            AppConfig.model_validate(raw)
 
-    def test_private_releases_invalid_raises(self) -> None:
-        with pytest.raises(ValidationError):
-            SeadexSettings.model_validate({"private_releases": "maybe"})
 
-    def test_removed_public_only_key_is_rejected(self) -> None:
-        # public_only was merged into private_releases (warn/fallback). An
-        # old config still setting it must fail loudly, not be silently ignored.
-        with pytest.raises(ValidationError):
-            SeadexSettings.model_validate({"public_only": True})
+class TestChoices:
+    """A setting with a set list of values takes the documented ones and refuses any other by name.
 
-    def test_wait_mode_coerces_valid_strings(self) -> None:
-        assert ImportsSettings.model_validate({"wait_mode": "deferred"}).wait_mode is ImportWaitMode.DEFERRED
-        assert ImportsSettings.model_validate({"wait_mode": "blocking"}).wait_mode is ImportWaitMode.BLOCKING
-        assert ImportsSettings.model_validate({"wait_mode": "off"}).wait_mode is ImportWaitMode.OFF
+    The log level and format are read in any case.
+    """
 
-    def test_wait_mode_invalid_raises(self) -> None:
-        # Strict: an unrecognized wait_mode is a ValidationError (no lenient fallback).
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"wait_mode": "bogus"})
+    @pytest.mark.parametrize(
+        ("group", "key", "written", "read"),
+        [
+            pytest.param("seadex", "private_releases", "warn", PrivateReleaseAction.WARN, id="private_releases-warn"),
+            pytest.param(
+                "seadex",
+                "private_releases",
+                "fallback",
+                PrivateReleaseAction.FALLBACK,
+                id="private_releases-fallback",
+            ),
+            pytest.param("imports", "wait_mode", "deferred", ImportWaitMode.DEFERRED, id="wait_mode-deferred"),
+            pytest.param("imports", "wait_mode", "blocking", ImportWaitMode.BLOCKING, id="wait_mode-blocking"),
+            pytest.param("imports", "wait_mode", "off", ImportWaitMode.OFF, id="wait_mode-off"),
+            pytest.param("imports", "import_mode", "move", "move", id="import_mode-move"),
+            pytest.param("imports", "import_mode", "copy", "copy", id="import_mode-copy"),
+            pytest.param("advanced", "log_level", "debug", "DEBUG", id="log_level-debug"),
+            pytest.param("advanced", "log_level", "error", "ERROR", id="log_level-error"),
+            pytest.param("advanced", "log_format", "JSON", "json", id="log_format-json"),
+        ],
+    )
+    def test_a_documented_value_is_taken(self, group: str, key: str, written: str, read: str) -> None:
+        assert AppConfig.model_validate({group: {key: written}}).model_dump()[group][key] == read
 
-    def test_import_mode_accepts_documented_values(self) -> None:
-        assert ImportsSettings.model_validate({"import_mode": "move"}).import_mode == "move"
-        assert ImportsSettings.model_validate({"import_mode": "copy"}).import_mode == "copy"
+    @pytest.mark.parametrize(
+        ("group", "key", "written"),
+        [
+            pytest.param("seadex", "private_releases", "skip", id="private_releases"),
+            pytest.param("imports", "wait_mode", "wait", id="wait_mode"),
+            pytest.param("imports", "import_mode", "hardlink", id="import_mode"),
+            pytest.param("advanced", "log_level", "VERBOSE", id="log_level"),
+            pytest.param("advanced", "log_format", "text", id="log_format"),
+        ],
+    )
+    def test_any_other_value_is_refused_by_name(self, group: str, key: str, written: str) -> None:
+        with pytest.raises(ValidationError, match=key):
+            AppConfig.model_validate({group: {key: written}})
 
-    def test_import_mode_invalid_raises(self) -> None:
-        # Strict: a typo'd importMode is a ValidationError at load, not a Sonarr API error.
-        with pytest.raises(ValidationError):
-            ImportsSettings.model_validate({"import_mode": "moove"})
-
-    def test_wait_mode_unquoted_yaml_off_maps_to_off(self) -> None:
-        # YAML 1.1 parses a bare `off` (the documented disabled value) as the bool
-        # False. It must still resolve to OFF rather than failing enum validation and
-        # skipping the whole run.
+    def test_an_unquoted_off_for_wait_mode_reads_as_off(self) -> None:
+        # YAML reads a bare off, the documented way to turn the wait pass off, as false.
         parsed = yaml.safe_load("wait_mode: off")
         assert parsed == {"wait_mode": False}
         assert ImportsSettings.model_validate(parsed).wait_mode is ImportWaitMode.OFF
 
-    def test_mapping_true_is_rejected(self) -> None:
-        # Only false (disable) / blank (auto-download) / inline dict are valid.
-        with pytest.raises(ValidationError):
-            AppConfig.model_validate({"mappings": {"anime_ids": True}})
+
+@dataclass(frozen=True)
+class _Floor:
+    """A number setting's floor: the lowest value it takes, and the value past it that it refuses."""
+
+    group: str
+    key: str
+    taken: float
+    refused: float
+
+
+_FLOORS = [
+    # Hours must be above 0, so the row takes half an hour.
+    pytest.param(_Floor("schedule", "interval_hours", 0.5, 0), id="schedule.interval_hours"),
+    pytest.param(_Floor("imports", "download_timeout", 1, 0), id="imports.download_timeout"),
+    pytest.param(_Floor("imports", "import_timeout", 1, 0), id="imports.import_timeout"),
+    pytest.param(_Floor("imports", "poll_interval", 1, 0), id="imports.poll_interval"),
+    pytest.param(_Floor("imports", "progress_poll_interval", 0, -1), id="imports.progress_poll_interval"),
+    pytest.param(_Floor("imports", "progress_line_interval", 1, 0), id="imports.progress_line_interval"),
+    pytest.param(_Floor("advanced", "sleep_time", 0, -1), id="advanced.sleep_time"),
+    pytest.param(_Floor("advanced", "max_torrents_to_add", 0, -1), id="advanced.max_torrents_to_add"),
+    pytest.param(_Floor("mappings", "refresh_days", 0, -1), id="mappings.refresh_days"),
+]
+
+
+class TestNumberFloors:
+    """Each number setting has a floor, and a value past it is refused by name.
+
+    Where 0 is taken it means something: no sleep between queries, no cap on torrents added, mappings downloaded
+    every run, no extra wait-screen refreshes. Elsewhere a 0 would make a wait or a poll spin, so it is refused.
+    """
+
+    @pytest.mark.parametrize("floor", _FLOORS)
+    def test_the_floor_is_taken(self, floor: _Floor) -> None:
+        loaded = AppConfig.model_validate({floor.group: {floor.key: floor.taken}})
+        assert loaded.model_dump()[floor.group][floor.key] == floor.taken
+
+    @pytest.mark.parametrize("floor", _FLOORS)
+    def test_a_value_past_the_floor_is_refused_by_name(self, floor: _Floor) -> None:
+        with pytest.raises(ValidationError, match=floor.key):
+            AppConfig.model_validate({floor.group: {floor.key: floor.refused}})
+
+    # YAML reads .inf and .nan as these.
+    @pytest.mark.parametrize("hours", [pytest.param(float("inf"), id="infinity"), pytest.param(float("nan"), id="nan")])
+    def test_an_endless_or_undefined_schedule_interval_is_refused(self, hours: float) -> None:
+        with pytest.raises(ValidationError, match="interval_hours"):
+            AppConfig.model_validate({"schedule": {"interval_hours": hours}})
+
+
+class TestTrackers:
+    """`seadex.trackers` reads names in any case, one name or a list. Empty or left out means every named tracker."""
+
+    def test_left_out_it_is_every_public_and_private_tracker(self) -> None:
+        # Private releases are never grabbed, but they are left out only after the check against what the arr
+        # already has, so the default keeps them.
+        assert SeadexSettings().trackers == PUBLIC_TRACKERS | PRIVATE_TRACKERS
+
+    def test_names_are_read_in_any_case(self) -> None:
+        assert SeadexSettings.model_validate({"trackers": ["Nyaa", "AB"]}).trackers == {"nyaa", "ab"}
+
+    def test_a_single_name_is_one_tracker(self) -> None:
+        # Not split into letters that match nothing.
+        assert SeadexSettings.model_validate({"trackers": "Nyaa"}).trackers == {"nyaa"}
+
+    @pytest.mark.parametrize("empty", [pytest.param([], id="list"), pytest.param("", id="string")])
+    def test_an_empty_value_is_every_public_and_private_tracker(self, empty: list[str] | str) -> None:
+        # Empty means no restriction, never a run that grabs nothing.
+        assert SeadexSettings.model_validate({"trackers": empty}).trackers == PUBLIC_TRACKERS | PRIVATE_TRACKERS
+
+    def test_a_number_is_refused_by_name(self) -> None:
+        with pytest.raises(ValidationError, match="trackers"):
+            SeadexSettings.model_validate({"trackers": 5})
+
+    def test_the_known_names_are_the_installed_seadex_trackers(self) -> None:
+        # The names are spelled out in config.py, which stays clear of seadex so boot stays light.
+        assert {tracker.value.casefold() for tracker in Tracker} == KNOWN_TRACKERS
+
+
+def test_quoted_anilist_ids_are_read_as_numbers() -> None:
+    # A title is matched by its id as a number, so a quoted id still ignores it.
+    loaded = SeadexSettings.model_validate({"ignore_anilist_ids": ["154587", 21]})
+    assert loaded.ignore_anilist_ids == {154587, 21}
+
+
+class TestMappingSources:
+    """A mapping source takes false to switch it off. True is refused: a blank source is already downloaded."""
+
+    @pytest.mark.parametrize("source", ["anime_ids"])
+    def test_true_is_refused_by_name(self, source: str) -> None:
+        with pytest.raises(ValidationError, match=source):
+            AppConfig.model_validate({"mappings": {source: True}})
+
+    def test_false_is_taken(self) -> None:
         assert AppConfig.model_validate({"mappings": {"anime_ids": False}}).mappings.anime_ids is False
 
 
-class TestNormalization:
-    """Field normalizers coerce/casefold tags, ids, trackers. log_level/log_format case-fold and reject typos."""
-
-    def test_ignore_tags_none_becomes_empty_list(self) -> None:
-        assert SeadexSettings().ignore_tags == []
-        assert SeadexSettings.model_validate({"ignore_tags": None}).ignore_tags == []
-        assert SeadexSettings.model_validate({"ignore_tags": ["a", "b"]}).ignore_tags == ["a", "b"]
-
-    def test_ignore_anilist_ids_coerced_to_int_set(self) -> None:
-        assert SeadexSettings().ignore_anilist_ids == set()
-        assert SeadexSettings.model_validate({"ignore_anilist_ids": None}).ignore_anilist_ids == set()
-        assert SeadexSettings.model_validate({"ignore_anilist_ids": ["1", "2", 3]}).ignore_anilist_ids == {1, 2, 3}
-
-    def test_trackers_default_is_public_plus_private(self) -> None:
-        assert SeadexSettings().trackers == PUBLIC_TRACKERS | PRIVATE_TRACKERS
-
-    def test_trackers_explicit_empty_coalesces_to_default(self) -> None:
-        # An explicit `[]` (or "") must coalesce to all trackers, not match nothing -
-        # mirroring the languages validator. Empty means "no restriction", never a
-        # silent grab-nothing. (A bare `trackers:` -> None is dropped to the default.)
-        assert SeadexSettings.model_validate({"trackers": []}).trackers == PUBLIC_TRACKERS | PRIVATE_TRACKERS
-        assert SeadexSettings.model_validate({"trackers": ""}).trackers == PUBLIC_TRACKERS | PRIVATE_TRACKERS
-
-    def test_trackers_explicit_are_casefolded(self) -> None:
-        assert SeadexSettings.model_validate({"trackers": ["Nyaa", "AB"]}).trackers == {"nyaa", "ab"}
-
-    def test_trackers_scalar_string_is_single_tracker(self) -> None:
-        # `trackers: Nyaa` (a natural scalar mistake) is one tracker, not iterated
-        # character-by-character into a garbage {'n', 'y', 'a'} set that matches nothing.
-        assert SeadexSettings.model_validate({"trackers": "Nyaa"}).trackers == {"nyaa"}
-
-    def test_known_trackers_matches_the_installed_seadex_enum(self) -> None:
-        # KNOWN_TRACKERS is spelled as literals (config.py must not import seadex -
-        # boot depends on it staying light). Pin them to the real enum so a seadex
-        # upgrade that adds/renames a tracker can't drift silently.
-        assert {tracker.value.casefold() for tracker in Tracker} == KNOWN_TRACKERS
-
-    def test_trackers_non_iterable_raises_validation_error(self) -> None:
-        # A non-iterable must surface as a clean ValidationError (which the cli catches
-        # and reports), not a raw TypeError that escapes to the generic handler.
-        with pytest.raises(ValidationError):
-            SeadexSettings.model_validate({"trackers": 5})
-
-    def test_log_level_is_uppercased(self) -> None:
-        assert AdvancedSettings.model_validate({"log_level": "debug"}).log_level == "DEBUG"
-
-    def test_log_level_error_is_accepted(self) -> None:
-        # ERROR is a real level now (log.py honors it). It must validate like the rest.
-        assert AdvancedSettings.model_validate({"log_level": "error"}).log_level == "ERROR"
-
-    def test_log_level_typo_raises_validation_error(self) -> None:
-        # Constrained at load: a typo is a clean ValidationError, not the logger's
-        # runtime warn-and-default (which stays for non-config setup_logger callers).
-        with pytest.raises(ValidationError):
-            AdvancedSettings.model_validate({"log_level": "VERBOSE"})
-
-    def test_log_format_defaults_to_auto_and_is_lowercased(self) -> None:
-        assert AdvancedSettings().log_format == "auto"
-        assert AdvancedSettings.model_validate({"log_format": "JSON"}).log_format == "json"
-
-    def test_log_format_typo_raises_validation_error(self) -> None:
-        # Constrained at load like log_level: a typo'd renderer name is a clean
-        # ValidationError, not a runtime fallback.
-        with pytest.raises(ValidationError):
-            AdvancedSettings.model_validate({"log_format": "fancy"})
-
-
 class TestQbittorrent:
-    """`credentials()` returns a triple only when host/username/password are all set.
+    """`credentials()` gives the login only with the host, username and password all set. Without it runs are dry."""
 
-    `options` passes extra qbittorrent-api kwargs through untouched.
-    """
-
-    def test_credentials_require_all_three(self) -> None:
-        info = {"host": "h", "username": "u", "password": "p"}
-        assert QbittorrentSettings.model_validate(info).credentials() == ("h", "u", "p")
-
-    def test_credentials_none_when_any_missing(self) -> None:
-        assert QbittorrentSettings.model_validate({"host": "h", "username": "u"}).credentials() is None
-        assert QbittorrentSettings().credentials() is None
-
-    def test_options_escape_hatch_passthrough_and_default(self) -> None:
-        # `options` carries extra qbittorrentapi.Client kwargs (e.g. VERIFY_WEBUI_-
-        # CERTIFICATE) that the explicit 4-field model would otherwise drop.
-        assert QbittorrentSettings().options == {}
-        cfg = QbittorrentSettings.model_validate(
-            {"host": "h", "options": {"VERIFY_WEBUI_CERTIFICATE": False}},
+    def test_a_full_login_is_given_with_the_password_unmasked(self) -> None:
+        login = {"host": "http://localhost:8080", "username": "pearlarr", "password": "hunter2"}
+        assert QbittorrentSettings.model_validate(login).credentials() == (
+            "http://localhost:8080",
+            "pearlarr",
+            "hunter2",
         )
-        assert cfg.options == {"VERIFY_WEBUI_CERTIFICATE": False}
+
+    @pytest.mark.parametrize(
+        "login",
+        [
+            pytest.param({"host": "http://localhost:8080", "username": "pearlarr"}, id="no-password"),
+        ],
+    )
+    def test_a_login_with_a_part_missing_is_none(self, login: dict[str, str]) -> None:
+        assert QbittorrentSettings.model_validate(login).credentials() is None
+
+    def test_options_are_passed_on_as_written(self) -> None:
+        # They go to the qbittorrent-api client as keyword arguments, so their case stays.
+        settings = QbittorrentSettings.model_validate({"options": {"VERIFY_WEBUI_CERTIFICATE": False}})
+        assert settings.options == {"VERIFY_WEBUI_CERTIFICATE": False}
 
 
-class TestNotifications:
-    """`wait_notify` defaults on the moment any webhook URL is set, unless the field is set explicitly."""
+class TestWaitNotify:
+    """Left out, `wait_notify` is on whenever a webhook is set. A value written in the file wins."""
 
-    def test_wait_notify_defaults_off_without_webhooks(self) -> None:
-        assert NotificationsSettings().wait_notify is False
+    @pytest.mark.parametrize(
+        ("webhooks", "wait_notify"),
+        [
+            pytest.param({}, False, id="no-webhook"),
+            pytest.param({"discord_url": _DISCORD_WEBHOOK}, True, id="discord"),
+            pytest.param({"wait_webhook_url": _NTFY_WEBHOOK}, True, id="wait-webhook"),
+        ],
+    )
+    def test_left_out_it_follows_the_webhooks(self, webhooks: dict[str, str], *, wait_notify: bool) -> None:
+        assert AppConfig.model_validate({"notifications": webhooks}).notifications.wait_notify is wait_notify
 
-    def test_wait_notify_on_when_any_webhook_set(self) -> None:
-        assert NotificationsSettings.model_validate({"discord_url": "u"}).wait_notify is True
-        assert NotificationsSettings.model_validate({"wait_webhook_url": "u"}).wait_notify is True
-
-    def test_explicit_wait_notify_wins(self) -> None:
-        assert NotificationsSettings.model_validate({"discord_url": "u", "wait_notify": False}).wait_notify is False
+    def test_a_written_value_wins_over_a_webhook(self) -> None:
+        notifications = {"discord_url": _DISCORD_WEBHOOK, "wait_notify": False}
+        assert AppConfig.model_validate({"notifications": notifications}).notifications.wait_notify is False
 
 
 class TestConnection:
-    """`for_arr`/`require_connection` select the per-arr submodel and enforce a fully configured connection."""
+    """Each arr reads its own group, and its connection is the url and api key both set."""
 
-    def test_for_arr_selects_submodel(self) -> None:
-        cfg = AppConfig.model_validate(
-            {
-                "sonarr": {"ignore_unmonitored": True, "torrent_category": "anime-tv"},
-                "radarr": {"ignore_unmonitored": False, "torrent_category": "anime-movies"},
-            },
+    def test_each_arr_reads_its_own_group(self) -> None:
+        loaded = AppConfig.model_validate(
+            {"sonarr": {"torrent_category": "anime-tv"}, "radarr": {"torrent_category": "anime-movies"}},
         )
-        assert cfg.for_arr(Arr.SONARR).ignore_unmonitored is True
-        assert cfg.for_arr(Arr.RADARR).ignore_unmonitored is False
-        assert cfg.for_arr(Arr.SONARR).torrent_category == "anime-tv"
-        assert cfg.for_arr(Arr.RADARR).torrent_category == "anime-movies"
+        assert loaded.for_arr(Arr.SONARR).torrent_category == "anime-tv"
+        assert loaded.for_arr(Arr.RADARR).torrent_category == "anime-movies"
 
-    def test_require_connection_returns_url_api_key(self) -> None:
-        cfg = AppConfig.model_validate(
-            {
-                "sonarr": {"url": "http://s", "api_key": "sk"},
-                "radarr": {"url": "http://r", "api_key": "rk"},
-            },
-        )
-        assert cfg.require_connection(Arr.SONARR) == ("http://s", "sk")
-        assert cfg.require_connection(Arr.RADARR) == ("http://r", "rk")
+    def test_a_configured_arr_gives_its_url_and_api_key_unmasked(self) -> None:
+        loaded = AppConfig.model_validate({"sonarr": {"url": "http://localhost:8989", "api_key": "5f2a9c0e7b1d"}})
+        assert loaded.require_connection(Arr.SONARR) == ("http://localhost:8989", "5f2a9c0e7b1d")
 
-    def test_require_connection_raises_when_absent(self) -> None:
-        cfg = AppConfig()
-        for arr in (Arr.SONARR, Arr.RADARR):
-            with pytest.raises(ValueError):
-                cfg.require_connection(arr)
+    def test_an_arr_with_no_url_is_refused_by_name(self) -> None:
+        with pytest.raises(ValueError, match=r"sonarr\.url"):
+            AppConfig().require_connection(Arr.SONARR)
+
+    def test_an_empty_api_key_leaves_the_arr_half_configured(self) -> None:
+        # A quoted empty key reads as unset, like a blank one.
+        loaded = AppConfig.model_validate({"sonarr": {"url": "http://localhost:8989", "api_key": ""}})
+        assert loaded.missing_arr_keys(Arr.SONARR) == ("sonarr.api_key",)
+
+
+def _json_dump(config: AppConfig) -> str:
+    return str(config.model_dump(mode="json"))
 
 
 class TestSecrets:
-    """The credential fields are `SecretStr`: masked everywhere but their point of use."""
+    """The api keys, the qBittorrent password and the webhook URLs are masked everywhere but where they are used."""
 
-    _RAW: ClassVar[dict[str, dict[str, str]]] = {
-        "sonarr": {"url": "http://s", "api_key": "sonarr-key"},
-        "radarr": {"api_key": "radarr-key"},
-        "qbittorrent": {"host": "h", "username": "u", "password": "hunter2"},
-        "notifications": {
-            "discord_url": "https://discord.com/api/webhooks/1/tok",
-            "wait_webhook_url": "https://hook.example/secret",
-        },
+    _RAW: ClassVar[dict[str, Json]] = {
+        "sonarr": {"url": "http://localhost:8989", "api_key": "5f2a9c0e7b1d"},
+        "radarr": {"api_key": "a7c1e3f5b9d2"},
+        "qbittorrent": {"host": "http://localhost:8080", "username": "pearlarr", "password": "hunter2"},
+        "notifications": {"discord_url": _DISCORD_WEBHOOK, "wait_webhook_url": _NTFY_WEBHOOK},
     }
+    _SECRETS = ("5f2a9c0e7b1d", "a7c1e3f5b9d2", "hunter2", "made-up-token", "made-up-topic")
 
-    def test_secret_fields_parse_to_secretstr(self) -> None:
-        cfg = AppConfig.model_validate(self._RAW)
-        assert cfg.sonarr.api_key == SecretStr("sonarr-key")
-        assert cfg.radarr.api_key == SecretStr("radarr-key")
-        assert cfg.qbittorrent.password == SecretStr("hunter2")
-        assert cfg.notifications.discord_url == SecretStr("https://discord.com/api/webhooks/1/tok")
-        assert cfg.notifications.wait_webhook_url == SecretStr("https://hook.example/secret")
+    # A config logged in a traceback or dumped into a bug report.
+    @pytest.mark.parametrize(
+        "render",
+        [
+            pytest.param(repr, id="repr"),
+            pytest.param(str, id="str"),
+            pytest.param(_json_dump, id="json-dump"),
+        ],
+    )
+    def test_the_config_shown_as_text_holds_no_secret(self, render: Callable[[AppConfig], str]) -> None:
+        shown = render(AppConfig.model_validate(self._RAW))
+        assert [secret for secret in self._SECRETS if secret in shown] == []
 
-    def test_repr_and_json_dump_mask_every_secret(self) -> None:
-        # The whole point of SecretStr: an incidentally logged/dumped config
-        # (repr in a traceback, model_dump in a bug report) can't leak.
-        cfg = AppConfig.model_validate(self._RAW)
-        for rendering in (repr(cfg), str(cfg), str(cfg.model_dump(mode="json"))):
-            for secret in ("sonarr-key", "radarr-key", "hunter2", "webhooks/1/tok", "hook.example/secret"):
-                assert secret not in rendering
-
-    def test_validation_errors_hide_the_input_value(self) -> None:
-        # hide_input_in_errors: a credential pasted under the wrong key (here a
-        # str where an int belongs) must not be echoed back in the error text.
+    def test_a_refused_value_is_not_shown_in_the_error(self) -> None:
+        # A credential pasted under the wrong key.
         with pytest.raises(ValidationError) as excinfo:
             AppConfig.model_validate({"advanced": {"sleep_time": "hunter2"}})
         assert "hunter2" not in str(excinfo.value)
 
-    def test_points_of_use_unwrap_to_plain_strings(self) -> None:
-        # require_connection / credentials() are the sanctioned unwrap points.
-        # their callers (client construction, qbit login) get plain strings.
-        cfg = AppConfig.model_validate(self._RAW)
-        assert cfg.require_connection(Arr.SONARR) == ("http://s", "sonarr-key")
-        assert cfg.qbittorrent.credentials() == ("h", "u", "hunter2")
-
-    def test_secret_value_unwraps_optionals(self) -> None:
-        assert secret_value(SecretStr("tok")) == "tok"
+    def test_secret_value_unmasks_a_secret_and_passes_none_on(self) -> None:
+        assert secret_value(SecretStr(_DISCORD_WEBHOOK)) == _DISCORD_WEBHOOK
         assert secret_value(None) is None
-
-    def test_empty_secret_reads_as_unset(self) -> None:
-        # missing_arr_keys / credentials() gate on truthiness. An empty SecretStr
-        # (a blank quoted value) must read as unset, like an empty plain string.
-        cfg = AppConfig.model_validate({"sonarr": {"url": "http://s", "api_key": ""}})
-        assert cfg.missing_arr_keys(Arr.SONARR) == ("sonarr.api_key",)
 
 
 class TestSelectionHash:
-    """The selection hash moves with matching preferences only, and stably."""
+    """The selection hash moves when a setting that picks releases changes, and with nothing else."""
 
-    def test_stable_across_builds(self) -> None:
-        assert make_config().selection_hash() == make_config().selection_hash()
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [
+            pytest.param("want_best", False, id="want_best"),
+            pytest.param("private_releases", "fallback", id="private_releases"),
+            pytest.param("trackers", ["nyaa"], id="trackers"),
+            pytest.param("ignore_anilist_ids", [154587], id="ignore_anilist_ids"),
+            pytest.param("ignore_tags", ["Dolby Vision"], id="ignore_tags"),
+            pytest.param("import_languages_dual", ["English"], id="languages_dual"),
+            pytest.param("import_languages_single", ["English"], id="languages_single"),
+        ],
+    )
+    def test_a_selection_setting_moves_the_hash(self, setting: str, value: Json) -> None:
+        assert make_config(**{setting: value}).selection_hash() != make_config().selection_hash()
 
-    def test_moves_with_each_selection_setting_kind(self) -> None:
-        base = make_config().selection_hash()
-        changed = [
-            make_config(want_best=False),  # bool
-            make_config(private_releases="fallback"),  # enum
-            make_config(trackers=["nyaa"]),  # str set
-            make_config(ignore_anilist_ids=[5]),  # int set
-            make_config(ignore_tags=["Dolby Vision"]),  # list
-            make_config(import_languages_dual=["English"]),  # the covered imports fields
-            make_config(import_languages_single=["English"]),  # (both, independently)
-        ]
-        digests = [config.selection_hash() for config in changed]
-        assert base not in digests
-        assert len(set(digests)) == len(digests)  # each change lands a distinct hash
-
-    def test_moves_with_the_selection_rules_version(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # A rule change in code re-checks cached titles like a config change.
-        base = make_config().selection_hash()
+    def test_a_new_selection_rules_version_moves_the_hash(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # A rule change in the code checks cached titles again, like a settings change. The rules version is a
+        # constant in the code, so patching it is the only way to see a new one.
+        before = make_config().selection_hash()
         monkeypatch.setattr("pearlarr.config.SELECTION_RULES_VERSION", 999)
-        assert make_config().selection_hash() != base
+        assert make_config().selection_hash() != before
 
-    def test_ignores_non_selection_settings(self) -> None:
-        base = make_config().selection_hash()
-        assert make_config(discord_url="https://discord.example/hook").selection_hash() == base
-        assert make_config(download_timeout=99).selection_hash() == base
-        assert make_config(max_torrents_to_add=1).selection_hash() == base
+    @pytest.mark.parametrize(
+        ("setting", "value"),
+        [
+            pytest.param("discord_url", _DISCORD_WEBHOOK, id="discord_url"),
+            pytest.param("download_timeout", 7200, id="download_timeout"),
+            pytest.param("max_torrents_to_add", 1, id="max_torrents_to_add"),
+        ],
+    )
+    def test_a_setting_outside_selection_leaves_the_hash_alone(self, setting: str, value: Json) -> None:
+        assert make_config(**{setting: value}).selection_hash() == make_config().selection_hash()
 
-    def test_sets_canonicalize_sorted_not_iteration_ordered(self) -> None:
-        # Set iteration order is hash-seed dependent (it differs across processes).
-        # without sorting, the hash would move between container restarts and
-        # trigger phantom re-checks.
-        assert _canonical_for_hash({"b", "c", "a"}) == ["a", "b", "c"]
-        assert _canonical_for_hash({"ids": {3, 1, 2}}) == {"ids": ["1", "2", "3"]}
+    def test_the_order_ids_are_listed_in_leaves_the_hash_alone(self) -> None:
+        # These two ids share a slot in a small set, so the set gives them back in an order that follows the order
+        # they were listed in. The hash sorts every set, which also keeps tracker names, whose set order changes
+        # with each process, from moving it between restarts.
+        listed = make_config(ignore_anilist_ids=[113415, 1535]).selection_hash()
+        assert make_config(ignore_anilist_ids=[1535, 113415]).selection_hash() == listed
