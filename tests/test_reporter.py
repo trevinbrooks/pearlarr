@@ -237,6 +237,7 @@ class TestTitleRows:
         assert state.stats == ArrRunStats(seadex_unreachable=1)
 
     def test_an_ignored_title_is_named_by_its_arr_item_without_asking_anilist(self) -> None:
+        # AniList has a name for it, so the row shows the arr item's only while AniList goes unasked.
         reporter, events = _reporter(anilist_name="Sousou no Frieren")
 
         reporter.log_ignored_anilist_id(ArrRunState(arr=Arr.SONARR, arr_title="Frieren"), 42)
@@ -553,9 +554,7 @@ class TestSummary:
         counts = SeverityCounter()
         counts.record(Severity.ERROR)  # before this arr run started
         reporter, events = _reporter(counts=counts)
-        stats = ArrRunStats(
-            checked=3, up_to_date=1, needs_action=[_title_needing_action(NeedsActionCause.PRIVATE_ONLY)]
-        )
+        stats = ArrRunStats(needs_action=[_title_needing_action(NeedsActionCause.PRIVATE_ONLY)])
         state = ArrRunState(
             arr=Arr.SONARR,
             import_wait_mode=ImportWaitMode.BLOCKING,
@@ -572,21 +571,19 @@ class TestSummary:
 
         reporter.log_arr_run_summary(state, dry_run=False, has_client=True)
 
-        assert events == [
-            ArrRunSummaryReady(
-                summary=ArrRunSummary(
-                    arr=Arr.SONARR,
-                    dry_run_note=None,
-                    grabbed_count=2,
-                    tally=ArrRunTally.from_stats(stats),
-                    wait_mode_on=True,
-                    warnings=2,
-                    errors=1,
-                    elapsed_s=62.0,
-                    tip=NeedsActionCause.PRIVATE_ONLY,
-                ),
-            ),
-        ]
+        (ready,) = events
+        assert isinstance(ready, ArrRunSummaryReady)
+        assert ready.summary == ArrRunSummary(
+            arr=Arr.SONARR,
+            dry_run_note=None,
+            grabbed_count=2,
+            tally=ArrRunTally.from_stats(stats),
+            wait_mode_on=True,
+            warnings=2,
+            errors=1,
+            elapsed_s=62.0,
+            tip=NeedsActionCause.PRIVATE_ONLY,
+        )
 
     @pytest.mark.parametrize(
         ("has_client", "note"),
