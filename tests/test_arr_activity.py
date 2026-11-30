@@ -35,15 +35,17 @@ from .fakes import CaptureHandler
 _NOW = datetime(2026, 7, 6, 12, 0, 0, tzinfo=UTC)
 
 
-def _rec(
+def _record(
     record_id: int,
     *,
     item_id: int = 1,
     event: str = "downloadFolderImported",
+    date: str = "2026-07-06T10:00:00Z",
     download_id: str | None = None,
     reason: str | None = None,
-    date: str = "2026-07-06T10:00:00Z",
 ) -> HistoryRecord:
+    """Sonarr's history record `record_id`, by default of a file imported into series `item_id` two hours ago."""
+
     return HistoryRecord(
         id=record_id,
         date=date,
@@ -54,15 +56,15 @@ def _rec(
     )
 
 
-class _Fetch:
-    """A recording fake `history_since`: scripted records, dates recorded."""
+class _History:
+    """Sonarr's history as a read gets it: `records`, or None for a read that fails. `asked_from` holds each date."""
 
     def __init__(self, records: list[HistoryRecord] | None) -> None:
         self.records = records
-        self.calls: list[str] = []
+        self.asked_from: list[str] = []
 
     def __call__(self, date: str) -> list[HistoryRecord] | None:
-        self.calls.append(date)
+        self.asked_from.append(date)
         return self.records
 
 
@@ -95,20 +97,20 @@ class TestRead:
 
     def test_bootstrap_queries_lookback_window_and_stores_max_id_checkpoint(self) -> None:
         activity, cache = _activity_reader()
-        fetch = _Fetch([_rec(5, item_id=3), _rec(7, item_id=4, date="2026-07-06T11:00:00Z")])
+        fetch = _History([_record(5, item_id=3), _record(7, item_id=4, date="2026-07-06T11:00:00Z")])
 
         scan = activity.read(fetch, now=_NOW)
 
         assert scan.touched == frozenset({3, 4})
         assert scan.rescan_all is False
-        assert fetch.calls == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
+        assert fetch.asked_from == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
         activity.stage_checkpoint()
         assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T11:00:00Z", 7)
 
     def test_id_cursor_dedup_skips_already_seen_records(self) -> None:
         activity, cache = _activity_reader()
         cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint(format_history_date(_NOW), 10))
-        fetch = _Fetch([_rec(9, item_id=1), _rec(10, item_id=1), _rec(11, item_id=2)])
+        fetch = _History([_record(9, item_id=1), _record(10, item_id=1), _record(11, item_id=2)])
 
         assert activity.read(fetch, now=_NOW).touched == frozenset({2})
 
@@ -116,10 +118,10 @@ class TestRead:
         activity, cache = _activity_reader()
         since = _NOW - timedelta(hours=2)
         cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint(format_history_date(since), 1))
-        fetch = _Fetch([])
+        fetch = _History([])
 
         assert activity.read(fetch, now=_NOW).rescan_all is False
-        assert fetch.calls == [format_history_date(since - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS))]
+        assert fetch.asked_from == [format_history_date(since - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS))]
 
     def test_checkpoint_beyond_lookback_clamps_and_signals_rescan(self) -> None:
         # A gap the clamp truncates: the un-queried stretch may hide changes,
@@ -127,13 +129,13 @@ class TestRead:
         activity, cache = _activity_reader()
         since = _NOW - timedelta(days=40)
         cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint(format_history_date(since), 1))
-        fetch = _Fetch([_rec(50, item_id=3, date="2026-07-06T09:00:00Z")])
+        fetch = _History([_record(50, item_id=3, date="2026-07-06T09:00:00Z")])
 
         scan = activity.read(fetch, now=_NOW)
 
         assert scan.rescan_all is True
         assert scan.touched == frozenset()
-        assert fetch.calls == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
+        assert fetch.asked_from == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
         activity.stage_checkpoint()
         assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T09:00:00Z", 50)
 
@@ -145,7 +147,7 @@ class TestRead:
         stored = HistoryCheckpoint(format_history_date(since), 1)
         cache.put_history_checkpoint(Arr.SONARR, stored)
 
-        scan = activity.read(_Fetch([]), now=_NOW)
+        scan = activity.read(_History([]), now=_NOW)
 
         assert scan.rescan_all is True
         activity.stage_checkpoint()
@@ -157,34 +159,34 @@ class TestRead:
             Arr.SONARR,
             HistoryCheckpoint(format_history_date(_NOW + timedelta(hours=1)), 1),
         )
-        fetch = _Fetch([])
+        fetch = _History([])
 
         assert activity.read(fetch, now=_NOW).rescan_all is False
-        assert fetch.calls == [format_history_date(_NOW - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS))]
+        assert fetch.asked_from == [format_history_date(_NOW - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS))]
 
     def test_unparseable_checkpoint_date_replays_lookback_and_rescans(self) -> None:
         activity, cache = _activity_reader()
         cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint("garbage", 1))
-        fetch = _Fetch([])
+        fetch = _History([])
 
         scan = activity.read(fetch, now=_NOW)
 
         assert scan.rescan_all is True
-        assert fetch.calls == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
+        assert fetch.asked_from == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
 
     def test_event_type_filtering(self) -> None:
         activity, _ = _activity_reader()
-        fetch = _Fetch(
+        fetch = _History(
             [
-                _rec(1, item_id=1, event="grabbed"),
-                _rec(2, item_id=2, event="episodeFileRenamed"),
-                _rec(3, item_id=3, event="downloadFailed"),
-                _rec(4, item_id=4, event="downloadIgnored"),
-                _rec(5, item_id=5, event="downloadFolderImported"),
-                _rec(6, item_id=6, event="seriesFolderImported"),
-                _rec(7, item_id=7, event="movieFolderImported"),
-                _rec(8, item_id=8, event="episodeFileDeleted"),
-                _rec(9, item_id=9, event="movieFileDeleted", reason="MissingFromDisk"),
+                _record(1, item_id=1, event="grabbed"),
+                _record(2, item_id=2, event="episodeFileRenamed"),
+                _record(3, item_id=3, event="downloadFailed"),
+                _record(4, item_id=4, event="downloadIgnored"),
+                _record(5, item_id=5, event="downloadFolderImported"),
+                _record(6, item_id=6, event="seriesFolderImported"),
+                _record(7, item_id=7, event="movieFolderImported"),
+                _record(8, item_id=8, event="episodeFileDeleted"),
+                _record(9, item_id=9, event="movieFileDeleted", reason="MissingFromDisk"),
             ],
         )
 
@@ -192,10 +194,10 @@ class TestRead:
 
     def test_upgrade_reason_delete_suppressed_both_casings(self) -> None:
         activity, cache = _activity_reader()
-        fetch = _Fetch(
+        fetch = _History(
             [
-                _rec(1, item_id=1, event="episodeFileDeleted", reason="upgrade"),
-                _rec(2, item_id=2, event="episodeFileDeleted", reason="Upgrade"),
+                _record(1, item_id=1, event="episodeFileDeleted", reason="upgrade"),
+                _record(2, item_id=2, event="episodeFileDeleted", reason="Upgrade"),
             ],
         )
 
@@ -216,10 +218,10 @@ class TestRead:
         cache = FakeCacheStore()
         cache.put_pending_import_row(arr, "beef01", {"infohash": "beef01"})
         activity = ArrActivityReader(arr, cache, make_logger())
-        fetch = _Fetch(
+        fetch = _History(
             [
-                _rec(1, item_id=1, event=event, download_id="BEEF01"),  # pending grab
-                _rec(2, item_id=2, event=event, download_id="cafe00"),  # someone else's grab
+                _record(1, item_id=1, event=event, download_id="BEEF01"),  # pending grab
+                _record(2, item_id=2, event=event, download_id="cafe00"),  # someone else's grab
             ],
         )
 
@@ -229,16 +231,16 @@ class TestRead:
         # The committed cursor dedups the overlap's replay, so the next run re-checks nothing.
         activity, cache = _activity_reader()
         cache.put_pending_import_row(Arr.SONARR, "beef01", {"infohash": "beef01"})
-        records = [_rec(1, item_id=2, download_id="BEEF01")]
+        records = [_record(1, item_id=2, download_id="BEEF01")]
 
-        assert activity.read(_Fetch(records), now=_NOW).touched == frozenset({2})
+        assert activity.read(_History(records), now=_NOW).touched == frozenset({2})
         activity.stage_checkpoint()
         next_run, _ = _activity_reader(cache)
-        assert next_run.read(_Fetch(records), now=_NOW).touched == frozenset()
+        assert next_run.read(_History(records), now=_NOW).touched == frozenset()
 
     def test_item_id_zero_dropped(self) -> None:
         activity, _ = _activity_reader()
-        fetch = _Fetch([_rec(1, item_id=0), _rec(2, item_id=6)])
+        fetch = _History([_record(1, item_id=0), _record(2, item_id=6)])
 
         assert activity.read(fetch, now=_NOW).touched == frozenset({6})
 
@@ -250,7 +252,7 @@ class TestRead:
         cache = FakeCacheStore()
         activity = ArrActivityReader(Arr.SONARR, cache, logger)
         try:
-            scan = activity.read(_Fetch(None), now=_NOW)
+            scan = activity.read(_History(None), now=_NOW)
         finally:
             logger.removeHandler(capture)
 
@@ -271,7 +273,7 @@ class TestRead:
         stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(days=40)), 1)
         cache.put_history_checkpoint(Arr.SONARR, stored)
 
-        scan = activity.read(_Fetch(None), now=_NOW)
+        scan = activity.read(_History(None), now=_NOW)
 
         assert scan.rescan_all is False
         activity.stage_checkpoint()
@@ -282,7 +284,7 @@ class TestRead:
         stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(hours=3)), 12)
         cache.put_history_checkpoint(Arr.SONARR, stored)
 
-        assert activity.read(_Fetch([]), now=_NOW).touched == frozenset()
+        assert activity.read(_History([]), now=_NOW).touched == frozenset()
         activity.stage_checkpoint()
         assert cache.get_history_checkpoint(Arr.SONARR) == stored
 
@@ -291,7 +293,7 @@ class TestRead:
         stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(hours=3)), 12)
         cache.put_history_checkpoint(Arr.SONARR, stored)
 
-        assert activity.read(_Fetch([_rec(11), _rec(12)]), now=_NOW).touched == frozenset()
+        assert activity.read(_History([_record(11), _record(12)]), now=_NOW).touched == frozenset()
         activity.stage_checkpoint()
         assert cache.get_history_checkpoint(Arr.SONARR) == stored
 
@@ -302,7 +304,7 @@ class TestRead:
         stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(hours=3)), 12)
         cache.put_history_checkpoint(Arr.SONARR, stored)
 
-        scan = activity.read(_Fetch([_rec(20, item_id=5, date="")]), now=_NOW)
+        scan = activity.read(_History([_record(20, item_id=5, date="")]), now=_NOW)
 
         assert scan.touched == frozenset({5})
         activity.stage_checkpoint()
