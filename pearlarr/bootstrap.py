@@ -215,7 +215,7 @@ def load_shared_config(
         )
     except ValidationError as e:
         # Surface the specific bad keys (nested path -> message) without a traceback,
-        # then skip + retry next run - same contract as the missing-file branch.
+        # then skip + retry next run.
         hub_error(
             f"Invalid configuration in {config}:\n{format_validation_errors(e)}\n"
             f"Fix the listed keys and re-run - skipping this run{retry_note}"
