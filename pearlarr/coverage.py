@@ -1,9 +1,13 @@
-"""Pure episode-coverage formatting helpers."""
+"""Pure episode-coverage formatting and reading helpers."""
 
+import re
 from collections.abc import Iterable
 
 from .arr_models import SonarrEpisode
 from .releases import EpisodeKey, PrintedKey, aired_label
+
+_RUN = re.compile(r"(?:S(\d+) )?E(\d+)(?:-E(\d+))?")
+"""One run of a coverage text: a season's first, as "S01 E01-E03", or a later one in that season, as "E07"."""
 
 
 def format_episode_ranges(episode_numbers: Iterable[int]) -> str:
@@ -46,6 +50,25 @@ def coverage_string(keys: Iterable[EpisodeKey]) -> str:
     return ", ".join(
         f"S{season:02d} {format_episode_ranges(episodes_by_season[season])}" for season in sorted(episodes_by_season)
     )
+
+
+def coverage_keys(coverage: str) -> tuple[EpisodeKey, ...] | None:
+    """The episodes a `coverage_string` text names. None for text not made of runs as it writes them, "" among them."""
+
+    keys: list[EpisodeKey] = []
+    season: int | None = None
+    for run in coverage.split(", "):
+        match = _RUN.fullmatch(run)
+        if match is None:
+            return None
+        if match[1] is not None:
+            season = int(match[1])
+        if season is None:
+            return None
+        first = int(match[2])
+        last = first if match[3] is None else int(match[3])
+        keys += (EpisodeKey(season, episode) for episode in range(first, last + 1))
+    return tuple(keys)
 
 
 def printed_coverage(keys: Iterable[PrintedKey]) -> str:
