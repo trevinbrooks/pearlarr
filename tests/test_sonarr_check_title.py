@@ -314,6 +314,30 @@ class TestSonarrCheckTitlePendingImportUpdates:
         (req,) = run.grab_requests
         assert req.pending_import_updates["h1"].file_map == placed
 
+    def test_a_file_named_by_the_titles_anilist_name_is_placed_by_its_number(self) -> None:
+        # Though I Am an Inept Villainess (Sonarr 275): Chihiro's singles write the title's AniList romaji spaced
+        # another way, and Sonarr's parse matched them to no series. The series' name doesn't name them.
+        written = "Futsutsuka na Akujo dewa Gozaimasu ga- Suuguu Chouso Torikae Den"
+        name = f"[Chihiro] {written} - 05 [1080p HEVC AAC][F94C53E6].mkv"
+        release = make_release(url=GRAB_URL, infohash="h1", files=[name], size=[1000])
+        run = FakeRunServices(
+            prologue_entry=make_entry_record(),
+            anilist_title="Futsutsuka na Akujo de wa Gozaimasu ga: Suuguu Chouso Torikae Den",
+            seadex_dict={"Chihiro": rg_group({GRAB_URL: release})},
+            plan_marks=frozenset({GRAB_URL}),
+            import_wait_mode=ImportWaitMode.BLOCKING,
+        )
+        series = SonarrSeries(id=275, title="Though I Am an Inept Villainess")
+        episodes = [sonarr_ep(1, n, ep_id=10204 + n, absolute=n) for n in range(1, 12)]
+        parse = parsed_info(season=0, absolutes=(5,), series_title=written)
+        sonarr = FakeSonarrClient(episodes=episodes, parse_fn={name: parse}.get)
+        strat = SonarrStrategy(make_run_deps(), run, sonarr_client=sonarr)
+
+        strat.check_title(series, 188139, TitleMapping(anilist_id=188139))
+
+        (req,) = run.grab_requests
+        assert req.pending_import_updates["h1"].file_map == {normalize_file_name(name): (10209,)}
+
     def test_an_unread_listing_places_nothing_and_skips_the_release(self) -> None:
         run = sonarr_grab_run([EP1, EP2], unread=Unread(seadex=True))
 
