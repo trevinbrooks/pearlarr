@@ -15,11 +15,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from pearlarr.arr_activity import (
-    ActivityRead,
-    ArrActivityReader,
-    parse_history_date,
-)
+from pearlarr.arr_activity import ActivityRead, ArrActivityReader, parse_history_date
 from pearlarr.arr_models import HistoryRecord
 from pearlarr.cache import HistoryCheckpoint
 from pearlarr.config import Arr
@@ -52,7 +48,7 @@ def _record(
     download_id: str | None = None,
     reason: str | None = None,
 ) -> HistoryRecord:
-    """Sonarr's history record `record_id`, by default of a file imported into series `item_id` two hours ago."""
+    """Sonarr's history record `record_id`, by default of a file imported into series `item_id` two hours before `_NOW`."""
 
     return HistoryRecord(
         id=record_id,
@@ -65,7 +61,10 @@ def _record(
 
 
 class _History:
-    """Sonarr's history as a read gets it: `records`, or None for a read that fails. `asked_from` holds each date."""
+    """Sonarr's history as a read gets it: `records`, or None for a read that fails.
+
+    `asked_from` holds each date a read asked for the history from.
+    """
 
     def __init__(self, records: list[HistoryRecord] | None) -> None:
         self.records = records
@@ -86,6 +85,8 @@ def _cache_holding(checkpoint: HistoryCheckpoint | None) -> FakeCacheStore:
 
 
 def _reader(cache: FakeCacheStore, *, arr: Arr = Arr.SONARR) -> ArrActivityReader:
+    """Sonarr's reader over `cache`, or `arr`'s."""
+
     return ArrActivityReader(arr, cache, make_logger())
 
 
@@ -112,7 +113,7 @@ class TestWhereAReadAsksFrom:
     @pytest.mark.parametrize(
         ("checkpoint", "asked_from", "every_title_checked_again"),
         [
-            pytest.param(_EARLIER_READ, "2026-07-05T08:00:00Z", False, id="checkpoint"),
+            pytest.param(_EARLIER_READ, "2026-07-05T08:00:00Z", False, id="recent-checkpoint"),
             pytest.param(None, _FURTHEST_BACK, False, id="no-checkpoint"),
             # Sonarr's clock may run ahead of pearlarr's.
             pytest.param(
@@ -122,7 +123,7 @@ class TestWhereAReadAsksFrom:
                 id="checkpoint-ahead-of-the-clock",
             ),
             pytest.param(_BEYOND_REACH, _FURTHEST_BACK, True, id="checkpoint-beyond-reach"),
-            # Empty, as a record Sonarr sent with no date has. The reader never stores one.
+            # Empty, the date of a record Sonarr sent without one. The reader never stores it.
             pytest.param(HistoryCheckpoint("", 12), _FURTHEST_BACK, True, id="checkpoint-with-no-date"),
         ],
     )
@@ -143,10 +144,10 @@ class TestWhereAReadAsksFrom:
 
 
 class TestWhatAReadNames:
-    """A read names the item of each record it hasn't seen of a file change there: an import, or a delete.
+    """A read names the item of each record it hasn't seen that changed a file in it: an import, or a delete.
 
-    A delete an upgrade made doesn't count. An import of pearlarr's own grab does, as the arr may import only part of
-    a grab.
+    A delete an upgrade made doesn't count, as the upgrade's import names the item. An import of pearlarr's own grab
+    does, as the arr may import only part of a grab.
     """
 
     @pytest.mark.parametrize(
@@ -186,7 +187,7 @@ class TestWhatAReadNames:
         assert reader.read(_History([_record(1, item_id=5, event=event)]), now=_NOW).touched == frozenset()
 
     def test_a_delete_an_upgrade_made_names_nothing_whatever_the_case(self) -> None:
-        # The upgrade's import names the item. Sonarr writes the reason as "Upgrade".
+        # Sonarr writes the reason as "Upgrade".
         reader = _reader(FakeCacheStore())
         history = _History(
             [
@@ -205,6 +206,7 @@ class TestWhatAReadNames:
         assert reader.read(history, now=_NOW).touched == frozenset({3})
 
     def test_a_record_of_no_series_names_nothing(self) -> None:
+        # A record with no series id, or a null one, reads as item 0.
         reader = _reader(FakeCacheStore())
 
         assert reader.read(_History([_record(1, item_id=0)]), now=_NOW).touched == frozenset()
