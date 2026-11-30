@@ -138,7 +138,7 @@ class TestWhereAReadAsksFrom:
         assert scan.rescan_all is every_title_checked_again
 
     def test_a_read_that_has_every_title_checked_again_names_no_item(self) -> None:
-        scan = _reader(_cache_holding(_BEYOND_REACH)).read(_History([_record(5, item_id=3)]), now=_NOW)
+        scan = _reader(_cache_holding(_BEYOND_REACH)).read(_History([_record(5)]), now=_NOW)
 
         assert scan == ActivityRead(touched=frozenset(), rescan_all=True)
 
@@ -184,15 +184,15 @@ class TestWhatAReadNames:
     def test_an_event_that_changes_no_file_names_nothing(self, event: str) -> None:
         reader = _reader(FakeCacheStore())
 
-        assert reader.read(_History([_record(1, item_id=5, event=event)]), now=_NOW).touched == frozenset()
+        assert reader.read(_History([_record(1, event=event)]), now=_NOW).touched == frozenset()
 
     def test_a_delete_an_upgrade_made_names_nothing_whatever_the_case(self) -> None:
         # Sonarr writes the reason as "Upgrade".
         reader = _reader(FakeCacheStore())
         history = _History(
             [
-                _record(1, item_id=1, event="episodeFileDeleted", reason="Upgrade"),
-                _record(2, item_id=2, event="episodeFileDeleted", reason="upgrade"),
+                _record(1, event="episodeFileDeleted", reason="Upgrade"),
+                _record(2, event="episodeFileDeleted", reason="upgrade"),
             ],
         )
 
@@ -201,7 +201,7 @@ class TestWhatAReadNames:
     def test_a_record_already_seen_is_skipped(self) -> None:
         # Asking from before its checkpoint, the read gets again the records the earlier read saw, up to its 12.
         reader = _reader(_cache_holding(_EARLIER_READ))
-        history = _History([_record(11, item_id=1), _record(12, item_id=2), _record(13, item_id=3)])
+        history = _History([_record(11), _record(12), _record(13, item_id=3)])
 
         assert reader.read(history, now=_NOW).touched == frozenset({3})
 
