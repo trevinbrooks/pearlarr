@@ -14,7 +14,7 @@ from pearlarr.cli import pearlarr_cli
 
 
 class TestVersionAndHelp:
-    """`--version`, `-h`, and a bare subcommand group all succeed instead of erroring.
+    """`--version` and `-h` succeed, and a bare subcommand group prints its help.
 
     The flag prints the package version, `-h` aliases `--help`, and the bare group falls back to its help text.
     """

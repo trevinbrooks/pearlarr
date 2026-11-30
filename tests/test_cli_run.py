@@ -216,8 +216,7 @@ class TestConfiguredArrs:
         assert recording.of_type(Diagnostic) == []
 
 
-# Mapping stanza shared by the runnable-config helpers: disabled sources keep
-# the resolver off the network, so a run gets past the shared-deps stage and
+# Every mapping source disabled keeps the resolver off the network, so a run gets past the shared-deps stage and
 # into the per-arr loop without any I/O.
 _NO_MAPPINGS = "mappings:\n  anime_ids: false\n  anime_lists: false\n  anibridge: false\n"
 
