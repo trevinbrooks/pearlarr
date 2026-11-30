@@ -103,6 +103,11 @@ class TestSonarrCheckTitleBeforeTheGrab:
                 ["AniBridge has no usable season ranges for Title - not checked"],
                 id="anibridge-no-usable-ranges",
             ),
+            pytest.param(
+                TitleMapping(anilist_id=5, tvdb_mappings={2: [(1, 12)]}, source=MappingSource.ANIBRIDGE),
+                [],
+                id="anibridge-season-not-in-sonarr",
+            ),
         ],
     )
     def test_sonarr_no_episodes_resolved_stops_and_warns_only_of_an_empty_anibridge_mapping(
