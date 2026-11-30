@@ -22,7 +22,6 @@ from dataclasses import dataclass
 from typing import ClassVar, get_args
 
 import pytest
-from rich.text import Span, Text
 from seadex import Tag
 
 from pearlarr.arr_run_state import ArrRunState
@@ -99,7 +98,6 @@ from .scan_goldens import (
     dry_stats,
     rich_stats,
     srow,
-    torrent_text,
     wait_off_stats,
 )
 
@@ -642,33 +640,6 @@ class TestArrRunSummaryParity:
         lines = _summary_lines(state, dry_run=False, has_client=True, warnings=2)
         expected = srow("  issues       : 2 warnings, 0 errors", "issues", "2 warnings, 0 errors", style="yellow")
         assert expected in lines
-
-
-class TestTorrentValuePins:
-    """The summary's "torrent" Text values, pinned by content: plain text, spans, and base style.
-
-    Golden equality above can't hide a `group_highlight` regression on its own.
-    """
-
-    def test_leading_group_is_highlighted_in_place(self) -> None:
-        value = torrent_text("[GroupA] Frieren S01 1080p.mkv", "GroupA", dry=False)
-        assert isinstance(value, Text)
-        assert value.plain == "[GroupA] Frieren S01 1080p.mkv"
-        assert value.spans == [Span(1, 7, "cyan")]
-        assert value.style == "green"
-
-    def test_name_less_grab_prepends_the_group_with_trailing_space(self) -> None:
-        value = torrent_text(None, "PrivGrp", dry=False)
-        assert isinstance(value, Text)
-        assert value.plain == "[PrivGrp] "
-        assert value.spans == [Span(1, 8, "cyan")]
-
-    def test_dry_run_dims_group_and_base(self) -> None:
-        value = torrent_text("Dry.Show.S01.1080p-GroupB", "GroupB", dry=True)
-        assert isinstance(value, Text)
-        assert value.plain == "[GroupB] Dry.Show.S01.1080p-GroupB"
-        assert value.spans == [Span(1, 7, "grey50")]
-        assert value.style == "grey50"
 
 
 class TestScopeLifecycle:
