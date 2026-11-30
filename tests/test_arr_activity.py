@@ -16,7 +16,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from pearlarr.arr_activity import (
-    HISTORY_MAX_LOOKBACK_DAYS,
     ActivityRead,
     ArrActivityReader,
     format_history_date,
@@ -155,20 +154,61 @@ class TestWhereAReadAsksFrom:
         assert scan == ActivityRead(touched=frozenset(), rescan_all=True)
 
 
+class TestTheCheckpoint:
+    """Once staged, a read's checkpoint is the newest record it read, so the next read skips what this one saw.
+
+    A read with nothing new leaves the checkpoint as it was, and so does one whose newest record has no date.
+    """
+
+    @pytest.mark.parametrize(
+        "checkpoint",
+        [
+            pytest.param(None, id="first-read"),
+            # It moves though this read has every title checked again, so the next read is in reach of it.
+            pytest.param(_BEYOND_REACH, id="checkpoint-beyond-reach"),
+        ],
+    )
+    def test_the_checkpoint_moves_to_the_newest_record_read(self, checkpoint: HistoryCheckpoint | None) -> None:
+        # The newest record changes no file, and the next read still skips it.
+        cache = _cache_holding(checkpoint)
+        reader = _reader(cache)
+        reader.read(_History([_record(5), _record(7, event="grabbed", date="2026-07-06T11:00:00Z")]), now=_NOW)
+
+        reader.stage_checkpoint()
+
+        assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T11:00:00Z", 7)
+
+    @pytest.mark.parametrize(
+        "records",
+        [
+            pytest.param([], id="no-record"),
+            pytest.param([_record(11)], id="only-a-record-already-seen"),
+            pytest.param(None, id="failed-read"),
+        ],
+    )
+    def test_a_read_with_nothing_new_leaves_the_checkpoint_as_it_was(self, records: list[HistoryRecord] | None) -> None:
+        cache = _cache_holding(_EARLIER_READ)
+        reader = _reader(cache)
+        reader.read(_History(records), now=_NOW)
+
+        reader.stage_checkpoint()
+
+        assert cache.get_history_checkpoint(Arr.SONARR) == _EARLIER_READ
+
+    def test_a_newest_record_with_no_date_is_named_but_not_made_the_checkpoint(self) -> None:
+        # A checkpoint with no date is one the reader can't read, which would have the next read check every title.
+        cache = _cache_holding(_EARLIER_READ)
+        reader = _reader(cache)
+
+        scan = reader.read(_History([_record(13, item_id=5, date="")]), now=_NOW)
+        reader.stage_checkpoint()
+
+        assert scan.touched == frozenset({5})
+        assert cache.get_history_checkpoint(Arr.SONARR) == _EARLIER_READ
+
+
 class TestRead:
     """`ArrActivityReader.read` windows/dedups history queries off the stored checkpoint, clamping bad or future dates to a full rescan, and filters touched ids by event type."""
-
-    def test_bootstrap_queries_lookback_window_and_stores_max_id_checkpoint(self) -> None:
-        activity, cache = _activity_reader()
-        fetch = _History([_record(5, item_id=3), _record(7, item_id=4, date="2026-07-06T11:00:00Z")])
-
-        scan = activity.read(fetch, now=_NOW)
-
-        assert scan.touched == frozenset({3, 4})
-        assert scan.rescan_all is False
-        assert fetch.asked_from == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T11:00:00Z", 7)
 
     def test_id_cursor_dedup_skips_already_seen_records(self) -> None:
         activity, cache = _activity_reader()
@@ -176,36 +216,6 @@ class TestRead:
         fetch = _History([_record(9, item_id=1), _record(10, item_id=1), _record(11, item_id=2)])
 
         assert activity.read(fetch, now=_NOW).touched == frozenset({2})
-
-    def test_checkpoint_beyond_lookback_clamps_and_signals_rescan(self) -> None:
-        # A gap the clamp truncates: the un-queried stretch may hide changes,
-        # so the scan demands a full re-check while the cursor still advances.
-        activity, cache = _activity_reader()
-        since = _NOW - timedelta(days=40)
-        cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint(format_history_date(since), 1))
-        fetch = _History([_record(50, item_id=3, date="2026-07-06T09:00:00Z")])
-
-        scan = activity.read(fetch, now=_NOW)
-
-        assert scan.rescan_all is True
-        assert scan.touched == frozenset()
-        assert fetch.asked_from == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T09:00:00Z", 50)
-
-    def test_gap_with_empty_window_still_signals_rescan(self) -> None:
-        # No fresh records to advance the cursor: coverage stays broken, so the
-        # rescan repeats next run until history produces a new stamp.
-        activity, cache = _activity_reader()
-        since = _NOW - timedelta(days=40)
-        stored = HistoryCheckpoint(format_history_date(since), 1)
-        cache.put_history_checkpoint(Arr.SONARR, stored)
-
-        scan = activity.read(_History([]), now=_NOW)
-
-        assert scan.rescan_all is True
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == stored
 
     def test_event_type_filtering(self) -> None:
         activity, _ = _activity_reader()
@@ -309,36 +319,5 @@ class TestRead:
         scan = activity.read(_History(None), now=_NOW)
 
         assert scan.rescan_all is False
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == stored
-
-    def test_empty_response_leaves_checkpoint_unchanged(self) -> None:
-        activity, cache = _activity_reader()
-        stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(hours=3)), 12)
-        cache.put_history_checkpoint(Arr.SONARR, stored)
-
-        assert activity.read(_History([]), now=_NOW).touched == frozenset()
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == stored
-
-    def test_stale_only_window_leaves_checkpoint_unchanged(self) -> None:
-        activity, cache = _activity_reader()
-        stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(hours=3)), 12)
-        cache.put_history_checkpoint(Arr.SONARR, stored)
-
-        assert activity.read(_History([_record(11), _record(12)]), now=_NOW).touched == frozenset()
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == stored
-
-    def test_empty_date_record_does_not_stash_a_checkpoint(self) -> None:
-        # An empty stored date would collapse the next window to the overlap.
-        # keep the old cursor and let the id dedup drop the re-delivery.
-        activity, cache = _activity_reader()
-        stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(hours=3)), 12)
-        cache.put_history_checkpoint(Arr.SONARR, stored)
-
-        scan = activity.read(_History([_record(20, item_id=5, date="")]), now=_NOW)
-
-        assert scan.touched == frozenset({5})
         activity.stage_checkpoint()
         assert cache.get_history_checkpoint(Arr.SONARR) == stored
