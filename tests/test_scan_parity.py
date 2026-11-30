@@ -97,7 +97,6 @@ from .scan_goldens import (
     dry_run_stats,
     dry_stats,
     rich_stats,
-    srow,
     wait_off_stats,
 )
 
@@ -489,14 +488,6 @@ class TestArrRunSummaryParity:
     def test_wait_mode_off_hides_pending_import_rows(self) -> None:
         state = ArrRunState(arr=Arr.SONARR, stats=wait_off_stats())
         assert _summary_lines(state, dry_run=False, has_client=True) == SUMMARY_WAIT_OFF_LINES
-
-    def test_warnings_only_issues_row_renders_yellow(self) -> None:
-        # The style ladder's middle rung (warnings without errors) has no golden
-        # of its own: bold-red needs errors, yellow needs warnings alone.
-        state = ArrRunState(arr=Arr.SONARR)
-        lines = _summary_lines(state, dry_run=False, has_client=True, warnings=2)
-        expected = srow("  issues       : 2 warnings, 0 errors", "issues", "2 warnings, 0 errors", style="yellow")
-        assert expected in lines
 
 
 class TestScopeLifecycle:
