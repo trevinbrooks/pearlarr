@@ -131,8 +131,7 @@ class TestUnexpectedConfigErrorSkips:
         assert error.trace is not None  # unexpected -> the traceback is kept
 
 
-# The canonical v0-schema config body: old enough to trigger auto-migrate,
-# used across TestConfigAutoMigrate and TestScheduledLifecycle.
+# A v0-schema config body: old enough to trigger auto-migrate.
 _OLD_SCHEMA_CONFIG = "seadex:\n  private_releases: allow\nsonarr:\n  url: http://s\n  api_key: k\n"
 # The same with no arr, so a run through the CLI stops at the selection, before any request.
 _OLD_SCHEMA_NO_ARRS = "seadex:\n  private_releases: allow\n"
