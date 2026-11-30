@@ -356,7 +356,7 @@ class TestMissingConfigExitsNonzero:
         assert config.read_text(encoding="utf-8") == starter_text()
         assert "a template was written" in result.output
         # This handler exits now. The skip-and-retry wording belongs to the others.
-        assert "Skipping this run" not in result.output
+        assert "skipping this run" not in result.output
 
     def test_bare_pearlarr_runs_scheduled_mode_and_exits_one(self) -> None:
         # No subcommand is the scheduled loop. A missing config stops it at once
