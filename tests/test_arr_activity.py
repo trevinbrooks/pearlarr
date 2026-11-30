@@ -17,7 +17,7 @@ import pytest
 
 from pearlarr.arr_activity import (
     HISTORY_MAX_LOOKBACK_DAYS,
-    HISTORY_QUERY_OVERLAP_HOURS,
+    ActivityRead,
     ArrActivityReader,
     format_history_date,
     parse_history_date,
@@ -33,6 +33,16 @@ from .builders import (
 from .fakes import CaptureHandler
 
 _NOW = datetime(2026, 7, 6, 12, 0, 0, tzinfo=UTC)
+"""The time every read runs at."""
+
+_FURTHEST_BACK = "2026-06-06T12:00:00Z"
+"""Thirty days before `_NOW`, as far back as a read asks."""
+
+_EARLIER_READ = HistoryCheckpoint("2026-07-06T10:00:00Z", 12)
+"""The checkpoint an earlier read left: its newest record, 12, came two hours before `_NOW`."""
+
+_BEYOND_REACH = HistoryCheckpoint("2026-05-27T12:00:00Z", 4)
+"""A checkpoint forty days old, from further back than a read reaches."""
 
 
 def _record(
@@ -73,6 +83,19 @@ def _activity_reader(cache: FakeCacheStore | None = None) -> tuple[ArrActivityRe
     return ArrActivityReader(Arr.SONARR, cache, make_logger()), cache
 
 
+def _cache_holding(checkpoint: HistoryCheckpoint | None) -> FakeCacheStore:
+    """A cache holding `checkpoint` as Sonarr's, or no checkpoint for None."""
+
+    cache = FakeCacheStore()
+    if checkpoint is not None:
+        cache.put_history_checkpoint(Arr.SONARR, checkpoint)
+    return cache
+
+
+def _reader(cache: FakeCacheStore, *, arr: Arr = Arr.SONARR) -> ArrActivityReader:
+    return ArrActivityReader(arr, cache, make_logger())
+
+
 class TestDateHelpers:
     """`parse_history_date`/`format_history_date` round-trip.
 
@@ -90,6 +113,46 @@ class TestDateHelpers:
 
     def test_garbage_is_none(self) -> None:
         assert parse_history_date("not-a-date") is None
+
+
+class TestWhereAReadAsksFrom:
+    """A read asks the history from a day and two hours before its checkpoint, or from as far back as it reaches.
+
+    It asks from as far back as it reaches with no checkpoint, and with one from further back than that or one it
+    can't read. Those two have every title checked again in place of naming items.
+    """
+
+    @pytest.mark.parametrize(
+        ("checkpoint", "asked_from", "every_title_checked_again"),
+        [
+            pytest.param(_EARLIER_READ, "2026-07-05T08:00:00Z", False, id="checkpoint"),
+            pytest.param(None, _FURTHEST_BACK, False, id="no-checkpoint"),
+            # Sonarr's clock may run ahead of pearlarr's.
+            pytest.param(
+                HistoryCheckpoint("2026-07-06T13:00:00Z", 12),
+                "2026-07-05T10:00:00Z",
+                False,
+                id="checkpoint-ahead-of-the-clock",
+            ),
+            pytest.param(_BEYOND_REACH, _FURTHEST_BACK, True, id="checkpoint-beyond-reach"),
+            # Empty, as a record Sonarr sent with no date has. The reader never stores one.
+            pytest.param(HistoryCheckpoint("", 12), _FURTHEST_BACK, True, id="checkpoint-with-no-date"),
+        ],
+    )
+    def test_a_read_asks_from_before_its_checkpoint_or_from_as_far_back_as_it_reaches(
+        self, checkpoint: HistoryCheckpoint | None, asked_from: str, every_title_checked_again: bool
+    ) -> None:
+        history = _History([])
+
+        scan = _reader(_cache_holding(checkpoint)).read(history, now=_NOW)
+
+        assert history.asked_from == [asked_from]
+        assert scan.rescan_all is every_title_checked_again
+
+    def test_a_read_that_has_every_title_checked_again_names_no_item(self) -> None:
+        scan = _reader(_cache_holding(_BEYOND_REACH)).read(_History([_record(5, item_id=3)]), now=_NOW)
+
+        assert scan == ActivityRead(touched=frozenset(), rescan_all=True)
 
 
 class TestRead:
@@ -113,15 +176,6 @@ class TestRead:
         fetch = _History([_record(9, item_id=1), _record(10, item_id=1), _record(11, item_id=2)])
 
         assert activity.read(fetch, now=_NOW).touched == frozenset({2})
-
-    def test_query_date_overlaps_behind_the_checkpoint(self) -> None:
-        activity, cache = _activity_reader()
-        since = _NOW - timedelta(hours=2)
-        cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint(format_history_date(since), 1))
-        fetch = _History([])
-
-        assert activity.read(fetch, now=_NOW).rescan_all is False
-        assert fetch.asked_from == [format_history_date(since - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS))]
 
     def test_checkpoint_beyond_lookback_clamps_and_signals_rescan(self) -> None:
         # A gap the clamp truncates: the un-queried stretch may hide changes,
@@ -152,27 +206,6 @@ class TestRead:
         assert scan.rescan_all is True
         activity.stage_checkpoint()
         assert cache.get_history_checkpoint(Arr.SONARR) == stored
-
-    def test_future_checkpoint_date_clamped_to_now(self) -> None:
-        activity, cache = _activity_reader()
-        cache.put_history_checkpoint(
-            Arr.SONARR,
-            HistoryCheckpoint(format_history_date(_NOW + timedelta(hours=1)), 1),
-        )
-        fetch = _History([])
-
-        assert activity.read(fetch, now=_NOW).rescan_all is False
-        assert fetch.asked_from == [format_history_date(_NOW - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS))]
-
-    def test_unparseable_checkpoint_date_replays_lookback_and_rescans(self) -> None:
-        activity, cache = _activity_reader()
-        cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint("garbage", 1))
-        fetch = _History([])
-
-        scan = activity.read(fetch, now=_NOW)
-
-        assert scan.rescan_all is True
-        assert fetch.asked_from == [format_history_date(_NOW - timedelta(days=HISTORY_MAX_LOOKBACK_DAYS))]
 
     def test_event_type_filtering(self) -> None:
         activity, _ = _activity_reader()
