@@ -11,7 +11,7 @@ test calls the command's function instead, which returns the bool the CLI
 turns into its exit code, when a run would go on to an arr, when the runner
 can't build the situation (a terminal, say), or when only that bool tells a
 skipped run from one that raises. The cache and config commands are also called
-as plain functions. `_invoke_offline` runs the CLI with every httpx request
+as plain functions. `invoke_offline` runs the CLI with every httpx request
 refused, so a run that gets past where it should stop fails instead of
 reaching the network.
 """
@@ -33,7 +33,7 @@ import pytest
 import respx
 import truststore
 import typer
-from typer.testing import CliRunner, Result
+from typer.testing import CliRunner
 
 from pearlarr.boot_flow import BootFlow
 from pearlarr.bootstrap import _rewrite_old_config, configured_arrs, load_shared_config
@@ -52,87 +52,27 @@ from pearlarr.cli import (
     pearlarr_cli,
     run_single,
 )
-from pearlarr.config import AppConfig, Arr, ArrTarget, template_path
+from pearlarr.config import AppConfig, Arr, ArrTarget
 from pearlarr.config_migrations import CONFIG_VERSION
 from pearlarr.log import LOG_NAME
-from pearlarr.output import (
-    Diagnostic,
-    FileLogRenderer,
-    Severity,
-    current_hub,
-)
+from pearlarr.output import Diagnostic, FileLogRenderer, Severity, current_hub
 from pearlarr.paths import AppPaths, resolve_paths
 from pearlarr.runlock import single_instance_lock
 from pearlarr.wait_types import ImportWaitMode
 
 from .builders import write_cache_db
+from .cli_builders import (
+    SKIP_NOTES,
+    invoke_offline,
+    needs_posix_permissions,
+    nothing_configured_line,
+    plain_lines,
+    run_scheduled_once,
+    starter_text,
+    write_current_config,
+    write_data_dir_config,
+)
 from .fakes import TtyStringIO, install_recording_hub, strip_ansi
-
-
-def _starter_text() -> str:
-    """What a user's starter copy holds: the template minus its generated-file banner."""
-
-    template = Path(template_path()).read_text(encoding="utf-8")
-    return "".join(line for line in template.splitlines(keepends=True) if not line.startswith("# GENERATED"))
-
-
-def _write_data_dir_config(body: str) -> Path:
-    """Write `body` as the config in the test's data dir, where `resolve_paths` looks for it, and give its path.
-
-    The file is owner-only, so a run adds no loose-permissions warning of its own.
-    """
-
-    paths = resolve_paths()
-    os.makedirs(paths.data_dir)
-    config = Path(paths.config_file)
-    config.write_text(body, encoding="utf-8")
-    config.chmod(0o600)
-    return config
-
-
-def _write_current_config(body: str = "") -> Path:
-    """`body` as a current-schema config, so a run adds no migration line of its own."""
-
-    return _write_data_dir_config(f"config_version: {CONFIG_VERSION}\n{body}")
-
-
-_TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d ")
-
-
-def _lines(text: str) -> list[str]:
-    """A run's plain console or log file lines, without the timestamp each one starts with."""
-
-    return [_TIMESTAMP.sub("", line) for line in text.splitlines()]
-
-
-# The notes a run that asked for both arrs prints when neither is configured.
-_SKIP_NOTES = [
-    "INFO [Pearlarr] Radarr not configured - not run during=boot",
-    "INFO [Pearlarr] Sonarr not configured - not run during=boot",
-]
-
-
-def _nothing_configured_line(config: Path) -> str:
-    """The plain line a run refuses with when `config` configures neither arr."""
-
-    return (
-        "ERROR [Pearlarr] Neither sonarr nor radarr is configured - set sonarr.url and sonarr.api_key, "
-        f"or radarr.url and radarr.api_key, in {config} during=boot"
-    )
-
-
-def _invoke_offline(*args: str) -> Result:
-    """Invoke the CLI with every httpx request refused, failing the test if one was made.
-
-    A run that gets past where it should stop then fails here instead of reaching the network. Only
-    qBittorrent's client uses requests instead, and no config here gives it credentials.
-    """
-
-    with respx.mock(assert_all_called=False) as router:
-        web = router.route().mock(side_effect=httpx.ConnectError("refused by the test"))
-        result = CliRunner().invoke(pearlarr_cli, list(args))
-    assert not web.called
-    return result
 
 
 class TestCacheRoundTrip:
@@ -402,7 +342,7 @@ class TestConfigInit:
         assert "--force" in capsys.readouterr().err
 
         assert config_init(force=True) is True
-        assert config.read_text() == _starter_text()
+        assert config.read_text() == starter_text()
         # The write is proven by the file content above. Drain the post-force echo so
         # it can't spill to the terminal under `-s` (output after a mid-test
         # readouterr() is flushed there at teardown when global capture is off).
@@ -557,25 +497,25 @@ class TestConfiguredArrs:
         self, radarr: str, flags: list[str], missing: str
     ) -> None:
         # A Sonarr setup asked for Radarr: a config mistake, so nothing runs,
-        # not even the configured Sonarr (`_invoke_offline` fails on its request).
-        config = _write_current_config("sonarr:\n  url: http://sonarr.invalid\n  api_key: k\n" + radarr)
+        # not even the configured Sonarr (`invoke_offline` fails on its request).
+        config = write_current_config("sonarr:\n  url: http://sonarr.invalid\n  api_key: k\n" + radarr)
 
-        result = _invoke_offline("run", "single", *flags)
+        result = invoke_offline("run", "single", *flags)
 
         assert result.exit_code == 1
-        assert _lines(result.stdout)[-1] == (
+        assert plain_lines(result.stdout)[-1] == (
             f"ERROR [Pearlarr] Radarr was selected but is not configured - set {missing} in {config} during=boot"
         )
 
     def test_nothing_configured_reports_and_refuses(self) -> None:
         # The refusal comes before the mapping sources are fetched: a run with
-        # nothing to do never downloads them (`_invoke_offline` fails on any request).
-        config = _write_current_config()
+        # nothing to do never downloads them (`invoke_offline` fails on any request).
+        config = write_current_config()
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
         assert result.exit_code == 1
-        assert _lines(result.stdout)[-3:] == [*_SKIP_NOTES, _nothing_configured_line(config)]
+        assert plain_lines(result.stdout)[-3:] == [*SKIP_NOTES, nothing_configured_line(config)]
 
     def test_fully_configured_passes_through_unchanged(self) -> None:
         recording = install_recording_hub()
@@ -594,13 +534,13 @@ _NO_MAPPINGS = "mappings:\n  anime_ids: false\n  anime_lists: false\n  anibridge
 def _write_runnable_config() -> None:
     """A config with Sonarr configured and every mapping source disabled."""
 
-    _write_data_dir_config("sonarr:\n  url: http://sonarr:8989\n  api_key: k\n" + _NO_MAPPINGS)
+    write_data_dir_config("sonarr:\n  url: http://sonarr:8989\n  api_key: k\n" + _NO_MAPPINGS)
 
 
 def _write_config_fetching_anime_ids() -> None:
     """A current config with Sonarr configured and the anime ids file as the one mapping source on."""
 
-    _write_current_config(
+    write_current_config(
         "sonarr:\n  url: http://sonarr.invalid\n  api_key: k\nmappings:\n  anime_lists: false\n  anibridge: false\n"
     )
 
@@ -665,14 +605,14 @@ class TestRunFailuresAreCleanAndNonzero:
     def test_malformed_yaml_fails_the_run_cleanly(self, capsys: pytest.CaptureFixture[str]) -> None:
         # The syntax error sits on the credential line. The report gives the problem and where it is from the
         # error's parts, never the error's own text, which quotes the line and so the api key.
-        config = _write_data_dir_config('sonarr:\n  api_key: "hunter2\n')
+        config = write_data_dir_config('sonarr:\n  api_key: "hunter2\n')
 
         assert run_single() is False
         out = capsys.readouterr().out
         assert (
             f"ERROR [Pearlarr] Unreadable YAML in {config} (while scanning a quoted scalar, found unexpected end of "
             "stream at line 3, column 1) - fix the file and re-run - skipping this run during=boot"
-        ) in _lines(out)
+        ) in plain_lines(out)
         assert "hunter2" not in out
         assert "Traceback" not in out
 
@@ -684,7 +624,7 @@ class TestRunFailuresAreCleanAndNonzero:
 
         assert run_single() is False
         assert "ERROR [Pearlarr] Could not fetch/parse the mapping sources - skipping this run during=boot" in (
-            _lines(capsys.readouterr().out)
+            plain_lines(capsys.readouterr().out)
         )
 
     def test_a_mapping_download_network_failure_reports_cleanly(self, capsys: pytest.CaptureFixture[str]) -> None:
@@ -697,7 +637,7 @@ class TestRunFailuresAreCleanAndNonzero:
             router.route().mock(side_effect=httpx.ConnectError("no network"))
             assert run_single() is False
 
-        assert _lines(capsys.readouterr().out)[-1] == (
+        assert plain_lines(capsys.readouterr().out)[-1] == (
             "ERROR [Pearlarr] Could not download the mapping sources (download failed: ConnectError) "
             "- check your network connection - skipping this run during=boot"
         )
@@ -706,7 +646,7 @@ class TestRunFailuresAreCleanAndNonzero:
         self,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _write_data_dir_config("sonar:\n  url: x\n")
+        write_data_dir_config("sonar:\n  url: x\n")
 
         assert run_single() is False
         out = capsys.readouterr().out
@@ -726,14 +666,14 @@ class TestConfigInspection:
         assert not os.path.exists(resolve_paths().config_file)
 
     def test_validate_lists_the_bad_keys(self, capsys: pytest.CaptureFixture[str]) -> None:
-        _write_data_dir_config("sonar:\n  url: x\n")
+        write_data_dir_config("sonar:\n  url: x\n")
         assert config_validate() is False
         err = capsys.readouterr().err
         assert "Invalid configuration" in err
         assert "  - sonar: unknown key" in err
 
     def test_validate_reports_malformed_yaml_cleanly(self, capsys: pytest.CaptureFixture[str]) -> None:
-        _write_data_dir_config('sonarr:\n  api_key: "hunter2\n')
+        write_data_dir_config('sonarr:\n  api_key: "hunter2\n')
         assert config_validate() is False
         captured = capsys.readouterr()
         assert "Unreadable YAML" in captured.err
@@ -741,7 +681,7 @@ class TestConfigInspection:
         assert "hunter2" not in captured.err + captured.out
 
     def test_validate_reports_what_a_run_would_use(self, capsys: pytest.CaptureFixture[str]) -> None:
-        _write_data_dir_config("sonarr:\n  url: http://sonarr:8989\n  api_key: k\n")
+        write_data_dir_config("sonarr:\n  url: http://sonarr:8989\n  api_key: k\n")
         assert config_validate() is True
         out = capsys.readouterr().out
         assert "OK" in out
@@ -753,7 +693,7 @@ class TestConfigInspection:
         self,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _write_data_dir_config(
+        write_data_dir_config(
             "sonarr:\n  url: http://sonarr:8989\n  api_key: hunter2\n"
             "notifications:\n  discord_url: https://discord.com/api/webhooks/1/tok\n"
         )
@@ -769,7 +709,7 @@ class TestConfigInspection:
     def test_validate_reports_an_old_schema_with_its_conversions(self, capsys: pytest.CaptureFixture[str]) -> None:
         # Valid-but-old is a status fact, not a failure: the run migrates it in
         # memory, and validate names the command that updates the file itself.
-        _write_data_dir_config("seadex:\n  private_releases: allow\n")
+        write_data_dir_config("seadex:\n  private_releases: allow\n")
         assert config_validate() is True
         out = capsys.readouterr().out
         assert "OK" in out
@@ -781,7 +721,7 @@ class TestConfigInspection:
         self,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _write_data_dir_config("radarr:\n  url: http://radarr:7878\n")
+        write_data_dir_config("radarr:\n  url: http://radarr:7878\n")
         assert config_validate() is True  # the file itself is valid
         assert "radarr.api_key is not set" in capsys.readouterr().out
 
@@ -789,7 +729,7 @@ class TestConfigInspection:
         self,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        _write_data_dir_config(
+        write_data_dir_config(
             "sonarr:\n  url: http://user:basicpass@sonarr:8989\n  api_key: k\n"
             "qbittorrent:\n"
             "  host: http://qbit:8080\n"
@@ -829,7 +769,7 @@ class TestConfigMigrate:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         text = "seadex:\n  public_only: true\nsonarr:\n  url: http://s\n  api_key: hunter2\n"
-        config = _write_data_dir_config(text)
+        config = write_data_dir_config(text)
 
         assert config_migrate() is True
 
@@ -846,7 +786,7 @@ class TestConfigMigrate:
 
     def test_a_current_file_is_nothing_to_do(self, capsys: pytest.CaptureFixture[str]) -> None:
         text = f"config_version: {CONFIG_VERSION}\nsonarr:\n  url: http://s\n"
-        config = _write_data_dir_config(text)
+        config = write_data_dir_config(text)
 
         assert config_migrate() is True
 
@@ -867,7 +807,7 @@ class TestConfigMigrate:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         text = "seadex:\n  public_only: true\ntypo_key: 1\n"
-        config = _write_data_dir_config(text)
+        config = write_data_dir_config(text)
 
         assert config_migrate() is False
 
@@ -881,7 +821,7 @@ class TestConfigMigrate:
         # A run rewrites an old config itself, under the same lock: the two
         # writers must never meet on the backup and temp files.
         text = "seadex:\n  public_only: true\n"
-        config = _write_data_dir_config(text)
+        config = write_data_dir_config(text)
         data_dir = resolve_paths().data_dir
 
         with single_instance_lock(data_dir):
@@ -922,67 +862,39 @@ class TestLogLevelWiring:
     """
 
     def test_the_config_level_is_applied_to_a_run(self) -> None:
-        config = _write_current_config("advanced:\n  log_level: ERROR\n")
+        config = write_current_config("advanced:\n  log_level: ERROR\n")
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
-        lines = _lines(result.stdout)
-        assert [line for line in lines if line in _SKIP_NOTES] == []
-        assert lines[-1] == _nothing_configured_line(config)
+        lines = plain_lines(result.stdout)
+        assert [line for line in lines if line in SKIP_NOTES] == []
+        assert lines[-1] == nothing_configured_line(config)
 
     def test_the_cli_override_wins_over_the_config(self) -> None:
-        _write_current_config("advanced:\n  log_level: ERROR\n")
+        write_current_config("advanced:\n  log_level: ERROR\n")
 
-        result = _invoke_offline("run", "single", "--log-level", "info")
+        result = invoke_offline("run", "single", "--log-level", "info")
 
-        assert [line for line in _lines(result.stdout) if line in _SKIP_NOTES] == _SKIP_NOTES
+        assert [line for line in plain_lines(result.stdout) if line in SKIP_NOTES] == SKIP_NOTES
 
     def test_the_cli_override_wins_in_scheduled_mode_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _write_current_config("advanced:\n  log_level: ERROR\n")
+        write_current_config("advanced:\n  log_level: ERROR\n")
 
-        result, _ = _run_scheduled_once(monkeypatch, "--log-level", "info")
+        result, _ = run_scheduled_once(monkeypatch, "--log-level", "info")
 
-        assert [line for line in _lines(result.stdout) if line in _SKIP_NOTES] == _SKIP_NOTES
+        assert [line for line in plain_lines(result.stdout) if line in SKIP_NOTES] == SKIP_NOTES
 
     @pytest.mark.parametrize("command", ["single", "scheduled"])
     def test_the_cli_level_holds_from_the_first_line(self, command: str) -> None:
         # The flag is known before the config is read, so the opening lines obey it too.
-        result = _invoke_offline("run", command, "--log-level", "warning")  # a fresh data dir: no config
+        result = invoke_offline("run", command, "--log-level", "warning")  # a fresh data dir: no config
 
-        assert _lines(result.stdout) == [
+        assert plain_lines(result.stdout) == [
             (
                 f"ERROR [Pearlarr] No config file at {resolve_paths().config_file} - a template was written - "
                 "fill it in and re-run during=boot"
             )
         ]
-
-
-class _StopScheduledLoop(Exception):
-    """Ends `run scheduled`'s endless loop from its faked sleep."""
-
-
-def _run_scheduled_once(
-    monkeypatch: pytest.MonkeyPatch, *args: str, schedule_time: str | None = None
-) -> tuple[Result, list[float]]:
-    """`pearlarr run scheduled` through its first run, offline, and the seconds it then went to sleep for.
-
-    `schedule_time` is the SCHEDULE_TIME the loop sees (None leaves it unset). The faked sleep ends the loop.
-    """
-
-    if schedule_time is None:
-        monkeypatch.delenv("SCHEDULE_TIME", raising=False)
-    else:
-        monkeypatch.setenv("SCHEDULE_TIME", schedule_time)
-    slept: list[float] = []
-
-    def sleep(seconds: float) -> NoReturn:
-        slept.append(seconds)
-        raise _StopScheduledLoop
-
-    monkeypatch.setattr(time, "sleep", sleep)
-    result = _invoke_offline("run", "scheduled", *args)
-    assert isinstance(result.exception, _StopScheduledLoop)
-    return result, slept
 
 
 class _SignalRecorder:
@@ -1007,32 +919,32 @@ class TestLogFormatWiring:
         return [cast("dict[str, object]", json.loads(line)) for line in stdout.splitlines()]
 
     def test_a_json_config_prints_one_json_object_per_line(self) -> None:
-        _write_current_config("advanced:\n  log_format: json\n")
+        write_current_config("advanced:\n  log_format: json\n")
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
         assert self._events(result.stdout)[0]["event"] == "pearlarr_started"
 
     def test_a_json_config_prints_json_in_scheduled_mode_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _write_current_config("advanced:\n  log_format: json\n")
+        write_current_config("advanced:\n  log_format: json\n")
 
-        result, _ = _run_scheduled_once(monkeypatch)
+        result, _ = run_scheduled_once(monkeypatch)
 
         events = self._events(result.stdout)
         assert (events[0]["event"], events[-1]["event"]) == ("scheduled_run_started", "next_run_scheduled")
 
     def test_a_rich_config_prints_the_rich_layout_off_a_terminal(self) -> None:
         # The runner's stdout is no terminal, so "auto" would have printed plain lines.
-        _write_current_config("advanced:\n  log_format: rich\n")
+        write_current_config("advanced:\n  log_format: rich\n")
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
         assert "  Sonarr not configured - not run" in result.stdout.splitlines()
 
     def test_a_rich_config_prints_the_rich_layout_in_scheduled_mode_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _write_current_config("advanced:\n  log_format: rich\n")
+        write_current_config("advanced:\n  log_format: rich\n")
 
-        result, _ = _run_scheduled_once(monkeypatch)
+        result, _ = run_scheduled_once(monkeypatch)
 
         lines = result.stdout.splitlines()
         assert "  Sonarr not configured - not run" in lines
@@ -1040,7 +952,7 @@ class TestLogFormatWiring:
 
     def test_auto_on_a_terminal_prints_the_rich_layout(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The runner's stdout is never a terminal, so this calls the command itself.
-        _write_current_config()
+        write_current_config()
         stream = TtyStringIO()
         monkeypatch.setattr(sys, "stdout", stream)
         # Windows CI has no VT console. The fake terminal plays a modern one.
@@ -1059,7 +971,7 @@ class TestMissingConfigExitsNonzero:
         assert result.exit_code == 1
 
         config = Path(resolve_paths().config_file)
-        assert config.read_text(encoding="utf-8") == _starter_text()
+        assert config.read_text(encoding="utf-8") == starter_text()
         assert "a template was written" in result.output
         # This handler exits now. The skip-and-retry wording belongs to the others.
         assert "Skipping this run" not in result.output
@@ -1067,11 +979,11 @@ class TestMissingConfigExitsNonzero:
     def test_bare_pearlarr_runs_scheduled_mode_and_exits_one(self) -> None:
         # No subcommand is the scheduled loop. A missing config stops it at once
         # instead of sleeping on a template nobody has filled in.
-        result = _invoke_offline()
+        result = invoke_offline()
 
         assert result.exit_code == 1
-        assert _lines(result.stdout)[0] == "INFO [run] scheduled run started number=1"
-        assert Path(resolve_paths().config_file).read_text(encoding="utf-8") == _starter_text()
+        assert plain_lines(result.stdout)[0] == "INFO [run] scheduled run started number=1"
+        assert Path(resolve_paths().config_file).read_text(encoding="utf-8") == starter_text()
 
 
 class TestOutdatedEnvNamesWarning:
@@ -1081,7 +993,7 @@ class TestOutdatedEnvNamesWarning:
         recording = install_recording_hub()
         monkeypatch.setenv("PEARLARR_IMPORTS__WAIT_TIMEOUT", "7")
         monkeypatch.setenv("PEARLARR_ADVANCED__CACHE_TIME", "3")
-        config = _write_current_config()
+        config = write_current_config()
 
         assert load_shared_config(str(config), BootFlow(), "") is not None
 
@@ -1102,7 +1014,7 @@ class TestUnknownTrackerWarning:
 
     @staticmethod
     def _load(body: str) -> AppConfig | None:
-        return load_shared_config(str(_write_current_config(body)), BootFlow(), "")
+        return load_shared_config(str(write_current_config(body)), BootFlow(), "")
 
     def test_unknown_value_warns_naming_it_and_the_vocabulary(self) -> None:
         recording = install_recording_hub()
@@ -1152,16 +1064,11 @@ class TestUnexpectedConfigErrorSkips:
         assert error.trace is not None  # unexpected -> the traceback is kept
 
 
-# chmod can't produce a read-only DIRECTORY or an unreadable file on Windows
-# (only the file read-only attribute binds), so these scenarios need POSIX.
-_needs_posix_permissions = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="chmod-based access denial does not bind on Windows",
-)
-
 # The canonical v0-schema config body: old enough to trigger auto-migrate,
 # used across TestConfigAutoMigrate and TestScheduledLifecycle.
 _OLD_SCHEMA_CONFIG = "seadex:\n  private_releases: allow\nsonarr:\n  url: http://s\n  api_key: k\n"
+
+
 # The same with no arr, so a run through the CLI stops at the selection, before any request.
 _OLD_SCHEMA_NO_ARRS = "seadex:\n  private_releases: allow\n"
 
@@ -1182,16 +1089,16 @@ class TestConfigAutoMigrate:
         return loaded
 
     def test_an_old_schema_file_is_rewritten_with_a_backup(self) -> None:
-        config = _write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
+        config = write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
         rewritten = config.read_text(encoding="utf-8")
         assert f"config_version: {CONFIG_VERSION}" in rewritten
         assert "private_releases: warn" in rewritten
         assert Path(f"{config}.bak").read_text(encoding="utf-8") == _OLD_SCHEMA_NO_ARRS
         # One line about the schema and no warning about it (the spaces skip "old_schema" in this test's path).
-        assert [line for line in _lines(result.stdout) if " schema " in line] == [
+        assert [line for line in plain_lines(result.stdout) if " schema " in line] == [
             (
                 "INFO [Pearlarr] Config migrated to the current schema - previous file saved as "
                 f"{config}.bak (details in the log) during=boot"
@@ -1200,32 +1107,32 @@ class TestConfigAutoMigrate:
 
     def test_a_scheduled_run_rewrites_an_old_schema_file_too(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Only a real run rewrites the file, so this is also what shows a scheduled run is no dry run.
-        config = _write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
+        config = write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
 
-        _run_scheduled_once(monkeypatch)
+        run_scheduled_once(monkeypatch)
 
         assert f"config_version: {CONFIG_VERSION}" in config.read_text(encoding="utf-8")
 
     def test_the_conversion_detail_goes_to_the_file_log(self) -> None:
-        _write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
+        write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
-        log_lines = _lines(Path(resolve_paths().log_dir, "Pearlarr.log").read_text(encoding="utf-8"))
+        log_lines = plain_lines(Path(resolve_paths().log_dir, "Pearlarr.log").read_text(encoding="utf-8"))
         (detail,) = [
             line for line in log_lines if line.startswith(f"INFO [Pearlarr] Config schema v0 -> v{CONFIG_VERSION}: ")
         ]
         assert "'allow'" in detail  # the private_releases conversion
         assert "wait_mode" in detail  # the note-only default flip comes along
         # The console prints every other line of the log.
-        assert _lines(result.stdout) == [line for line in log_lines if line != detail]
+        assert plain_lines(result.stdout) == [line for line in log_lines if line != detail]
 
     def test_a_raised_log_level_drops_the_details_promise(self) -> None:
         # At --log-level warning the INFO detail line never reaches the file
         # log, so the console note must not point at it.
         recording = install_recording_hub()
         current_hub().set_level(int(Severity.WARNING))
-        config = _write_data_dir_config(_OLD_SCHEMA_CONFIG)
+        config = write_data_dir_config(_OLD_SCHEMA_CONFIG)
 
         _rewrite_old_config(str(config), self._load(config), dry_run=False)
 
@@ -1234,20 +1141,20 @@ class TestConfigAutoMigrate:
         assert "details in the log" not in notice.message
 
     def test_a_dry_run_leaves_the_file_alone_behind_a_note(self) -> None:
-        config = _write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
+        config = write_data_dir_config(_OLD_SCHEMA_NO_ARRS)
 
-        result = _invoke_offline("run", "single", "--dry-run")
+        result = invoke_offline("run", "single", "--dry-run")
 
         assert config.read_text(encoding="utf-8") == _OLD_SCHEMA_NO_ARRS
         assert not os.path.exists(f"{config}.bak")
-        assert [line for line in _lines(result.stdout) if " schema " in line] == [
+        assert [line for line in plain_lines(result.stdout) if " schema " in line] == [
             "INFO [Pearlarr] Config uses an older schema - left unchanged on a dry run during=boot"
         ]
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_an_unwritable_file_falls_back_in_memory_with_a_short_warning(self) -> None:
         recording = install_recording_hub()
-        config = _write_data_dir_config(_OLD_SCHEMA_CONFIG)
+        config = write_data_dir_config(_OLD_SCHEMA_CONFIG)
         loaded = self._load(config)
         config.parent.chmod(0o500)  # the temp-file create fails before anything is touched
         try:
@@ -1269,7 +1176,7 @@ class TestConfigAutoMigrate:
     def test_a_current_schema_file_is_left_alone(self) -> None:
         recording = install_recording_hub()
         body = f"config_version: {CONFIG_VERSION}\nsonarr:\n  url: http://s\n  api_key: k\n"
-        config = _write_data_dir_config(body)
+        config = write_data_dir_config(body)
 
         _rewrite_old_config(str(config), self._load(config), dry_run=False)
 
@@ -1281,14 +1188,14 @@ class TestConfigAutoMigrate:
 class TestLooseConfigPermissions:
     """A config other users can read warns with the command that fixes it."""
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_a_world_readable_config_warns_with_the_fix(self) -> None:
-        config = _write_current_config()
+        config = write_current_config()
         config.chmod(0o644)
 
-        result = _invoke_offline("run", "single")
+        result = invoke_offline("run", "single")
 
-        assert [line for line in _lines(result.stdout) if line.startswith("WARNING")] == [
+        assert [line for line in plain_lines(result.stdout) if line.startswith("WARNING")] == [
             (
                 f"WARNING [Pearlarr] Config file {config} is readable by other users and holds API keys - "
                 f"tighten it with: chmod 600 {config} during=boot"
@@ -1306,7 +1213,7 @@ class TestUnwritableDataDir:
     scheduled daemon - while `config validate` reports it and exits 1.
     """
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_run_single_reports_and_exits_one(
         self,
         tmp_path: Path,
@@ -1349,7 +1256,7 @@ class TestUnwritableDataDir:
         assert f"Cannot write to the data directory {data_dir}" in result.stderr
         assert "Traceback" not in result.output
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_config_init_into_a_readonly_dir_reports_cleanly(
         self,
         tmp_path: Path,
@@ -1370,7 +1277,7 @@ class TestUnwritableDataDir:
         assert f"Cannot write to the data directory {data_dir}" in result.stderr
         assert "Traceback" not in result.output
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_cache_restore_into_a_readonly_dir_leaves_the_db_alone(
         self,
         tmp_path: Path,
@@ -1394,7 +1301,7 @@ class TestUnwritableDataDir:
         assert result.stderr.endswith(") - cache.db is left unchanged\n")
         assert (data_dir / "cache.db").read_bytes() == live
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_an_unreadable_config_skips_the_run_instead_of_exiting(
         self,
         capsys: pytest.CaptureFixture[str],
@@ -1402,7 +1309,7 @@ class TestUnwritableDataDir:
         # Handler order in load_shared_config matters twice: FileNotFoundError
         # (exit 1) must not swallow this OSError, and the OSError handler must
         # catch it before the traceback handler. Skip + retry, never exit.
-        config = _write_data_dir_config("sonarr:\n  url: http://s\n  api_key: k\n")
+        config = write_data_dir_config("sonarr:\n  url: http://s\n  api_key: k\n")
         config.chmod(0o000)
         try:
             assert run_single() is False
@@ -1414,9 +1321,9 @@ class TestUnwritableDataDir:
         assert "skipping this run" in out
         assert "Traceback" not in out
 
-    @_needs_posix_permissions
+    @needs_posix_permissions
     def test_config_validate_on_an_unreadable_file_names_the_fix(self) -> None:
-        config = _write_current_config()
+        config = write_current_config()
         config.chmod(0o000)
         try:
             result = CliRunner().invoke(pearlarr_cli, ["config", "validate"])
@@ -1448,11 +1355,11 @@ class TestScheduledLifecycle:
     def test_invalid_config_still_skips_and_retries(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Only the missing file exits: an invalid config is likely mid-edit, so
         # the loop reports it, skips the run and sleeps until the next one.
-        config = _write_current_config("sonar:\n  url: x\n")
+        config = write_current_config("sonar:\n  url: x\n")
 
-        result, slept = _run_scheduled_once(monkeypatch)
+        result, slept = run_scheduled_once(monkeypatch)
 
-        assert [line for line in _lines(result.stdout) if line.startswith("ERROR")] == [
+        assert [line for line in plain_lines(result.stdout) if line.startswith("ERROR")] == [
             (
                 f"ERROR [Pearlarr] Invalid configuration in {config}:\\n  - sonar: unknown key\\n"
                 "Fix the listed keys and re-run - skipping this run - will retry in 6h (Ctrl-C to stop) during=boot"
@@ -1461,7 +1368,7 @@ class TestScheduledLifecycle:
         assert slept == [6 * 3600]
 
     def test_a_run_deletes_log_backups_older_than_the_retention(self) -> None:
-        _write_current_config("advanced:\n  log_retention_days: 3\n")
+        write_current_config("advanced:\n  log_retention_days: 3\n")
         logs = Path(resolve_paths().log_dir)
         logs.mkdir()
         now = time.time()
@@ -1470,7 +1377,7 @@ class TestScheduledLifecycle:
             backup.write_text("an earlier run\n", encoding="utf-8")
             os.utime(backup, (now - days_old * 86400, now - days_old * 86400))
 
-        _invoke_offline("run", "single")
+        invoke_offline("run", "single")
 
         assert sorted(path.name for path in logs.glob("Pearlarr.log.*")) == ["Pearlarr.log.one-day-old"]
 
@@ -1497,12 +1404,12 @@ class TestScheduledLifecycle:
 
     def test_a_scheduled_run_states_its_number_and_the_next_run_time(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The number opens this run's log file, not the last run's.
-        _write_current_config()
+        write_current_config()
         before = datetime.now().astimezone()
 
-        _run_scheduled_once(monkeypatch)
+        run_scheduled_once(monkeypatch)
 
-        lines = _lines(Path(resolve_paths().log_dir, "Pearlarr.log").read_text(encoding="utf-8"))
+        lines = plain_lines(Path(resolve_paths().log_dir, "Pearlarr.log").read_text(encoding="utf-8"))
         assert lines[0] == "INFO [run] scheduled run started number=1"
         prefix = "INFO [run] next run scheduled at="
         assert lines[-1].startswith(prefix)
@@ -1511,11 +1418,11 @@ class TestScheduledLifecycle:
         assert abs((next_run - (before + timedelta(hours=6))).total_seconds()) < 60
 
     def test_a_scheduled_run_asks_for_every_arr(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _write_current_config()
+        write_current_config()
 
-        result, _ = _run_scheduled_once(monkeypatch)
+        result, _ = run_scheduled_once(monkeypatch)
 
-        assert [line for line in _lines(result.stdout) if "not configured - not run" in line] == _SKIP_NOTES
+        assert [line for line in plain_lines(result.stdout) if "not configured - not run" in line] == SKIP_NOTES
 
     @pytest.mark.parametrize("command", ["single", "scheduled"])
     def test_the_run_commands_register_the_sigterm_handler_before_the_run(
@@ -1550,16 +1457,18 @@ class TestRunLockContention:
 
         with single_instance_lock(data_dir) as held:
             assert held
-            result = _invoke_offline("run", "single")
+            result = invoke_offline("run", "single")
 
         assert result.exit_code == 1
-        assert _lines(result.stdout) == [
+        assert plain_lines(result.stdout) == [
             f"WARNING [Pearlarr] Another Pearlarr run is active in {data_dir} - skipping this run"
         ]
         assert not os.path.exists(resolve_paths().config_file)
 
 
 _INTERVAL_2_5 = "schedule:\n  interval_hours: 2.5\n"
+
+
 _INTERVAL_INVALID = "schedule:\n  interval_hours: -1\n"  # fails validation
 
 
@@ -1611,12 +1520,12 @@ class TestScheduleHours:
         warnings: list[str],
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _write_current_config(body)
+        write_current_config(body)
 
-        result, slept = _run_scheduled_once(monkeypatch, schedule_time=schedule_time)
+        result, slept = run_scheduled_once(monkeypatch, schedule_time=schedule_time)
 
         assert slept == [hours * 3600]
-        assert [line for line in _lines(result.stdout) if line.startswith("WARNING")] == warnings
+        assert [line for line in plain_lines(result.stdout) if line.startswith("WARNING")] == warnings
 
 
 def test_commands_verify_tls_against_the_os_trust_store() -> None:
