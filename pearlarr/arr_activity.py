@@ -22,9 +22,10 @@ from .arr_models import HistoryRecord
 from .cache import AbstractCacheStore, HistoryCheckpoint
 from .config import Arr
 
-# Re-query overlap behind the checkpoint (covers tz/clock skew between the arr
-# server and pearlarr) and the hard lookback cap on a history query: the reply is unpaged,
-# so a long-idle checkpoint or an old pending import would pull months of events.
+# Re-query overlap behind the checkpoint, and the hard lookback cap on a history query. The checkpoint is dated by
+# pearlarr's clock and the arr answers by its own, so the overlap is how far ahead of the arr's pearlarr's clock may
+# run before a read skips records. The cap is there because the reply is unpaged, so a long-idle checkpoint or an old
+# pending import would pull months of events.
 HISTORY_QUERY_OVERLAP_HOURS = 26
 HISTORY_MAX_LOOKBACK_DAYS = 30
 
@@ -51,7 +52,7 @@ class ActivityRead:
 
 
 def parse_history_date(value: str) -> datetime | None:
-    """Parse an arr ISO8601 stamp to an aware UTC datetime, or None."""
+    """Parse an ISO8601 stamp to an aware UTC datetime, or None."""
 
     try:
         parsed = datetime.fromisoformat(value)
@@ -63,7 +64,7 @@ def parse_history_date(value: str) -> datetime | None:
 
 
 def format_history_date(value: datetime) -> str:
-    """Render an aware datetime as the arr-facing UTC ISO8601 stamp."""
+    """Render an aware datetime as a UTC ISO8601 stamp, the form a history query and a stored checkpoint take."""
 
     return value.astimezone(UTC).strftime(_HISTORY_DATE_FORMAT)
 
@@ -102,8 +103,9 @@ class ArrActivityReader:
         """Read the window since the checkpoint for arr-side file changes.
 
         A fetch failure (None) fails open: nothing dirty, the checkpoint untouched
-        so a coverage gap is re-detected next run. An empty window stashes no
-        checkpoint either. Broken coverage returns `rescan_all`, not a touched set.
+        so a coverage gap is re-detected next run. Any other read stashes a
+        checkpoint of its own time and the newest record id seen. Broken coverage
+        returns `rescan_all`, not a touched set.
 
         Args:
             fetch: The strategy's `history_since` (takes the ISO8601 query date).
@@ -126,14 +128,12 @@ class ArrActivityReader:
 
         last_id = checkpoint.last_id if checkpoint is not None else 0
         fresh = [record for record in records if record.id > last_id]
-        if fresh:
-            newest = max(fresh, key=lambda record: record.id)
-            # An empty date would collapse the next window to the overlap. Keep
-            # the old cursor and let the id dedup drop the re-delivery.
-            if newest.date:
-                self._staged_checkpoint = HistoryCheckpoint(since_date=newest.date, last_id=newest.id)
-        if window.rescan_all or not fresh:
-            return ActivityRead(touched=frozenset(), rescan_all=window.rescan_all)
+        newest_id = max((record.id for record in fresh), default=last_id)
+        # Dated at this read, not by its newest record. Dated by the record, a month with no history would put the
+        # checkpoint out of reach, and every later run would check every title again.
+        self._staged_checkpoint = HistoryCheckpoint(since_date=format_history_date(now), last_id=newest_id)
+        if window.rescan_all:
+            return ActivityRead(touched=frozenset(), rescan_all=True)
 
         touched = frozenset(record.item_id for record in fresh if record.item_id > 0 and _is_file_change(record))
         return ActivityRead(touched=touched, rescan_all=False)
@@ -150,6 +150,8 @@ class ArrActivityReader:
             # Unreadable cursor date: coverage unknown, so replay the full
             # lookback and re-check everything once.
             return _QueryWindow(floor, True)
+        # A checkpoint ahead of the clock, as after the clock is set back, counts as dated now, so the overlap
+        # reaches back from this read.
         query_date = min(parsed, now) - timedelta(hours=HISTORY_QUERY_OVERLAP_HOURS)
         if query_date < floor:
             # The clamp truncates the window: events between the true

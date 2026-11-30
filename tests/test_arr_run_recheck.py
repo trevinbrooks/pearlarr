@@ -81,11 +81,10 @@ def _shown_unchanged(recording: RecordingHub) -> list[int | None]:
     return [header.anilist_id for header in recording.of_type(TitleHeader) if header.state is TitleState.UNCHANGED]
 
 
-def _activity_note(recording: RecordingHub) -> str | None:
-    """The note the run's activity read ended its boot step on. None when the run showed no such step."""
+def _activity_notes(recording: RecordingHub) -> list[str | None]:
+    """The note each run's activity read ended its boot step on, in the runs' order. A run with no such step adds none."""
 
-    notes = [step.detail for step in recording.of_type(BootStepFinished) if step.label == "Checking Sonarr activity"]
-    return notes[0] if notes else None
+    return [step.detail for step in recording.of_type(BootStepFinished) if step.label == "Checking Sonarr activity"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -109,35 +108,34 @@ _GAP = HistoryCheckpoint("2020-01-01T00:00:00Z", 1)
 Its record 1 came before `sonarr_file_imported`'s.
 """
 
+_GAP_NOTE = "history gap - checking every title again"
+"""The note of a run whose history read has every title checked again."""
+
 
 class TestWhatARunChecksAgain:
     """A run checks again the cached titles Sonarr's history or the start-of-run hook names.
 
-    A title is named by a file change in its series since the last run, and every title is when that history can't
-    all be read. A history read that names no title leaves the hook's titles named. Either setting that turns the
-    history read off skips its boot step, and with the ignore flag every title is checked anyway.
+    A title is named by a file change in its series since the last run. When that history can't all be read, one run
+    checks every title again and the next doesn't, as each full run stores a checkpoint whatever its read found. A
+    history read that names no title leaves the hook's titles named. Either setting that turns the history read off
+    skips its boot step, and with the ignore flag every title is checked anyway.
     """
 
     @pytest.mark.parametrize(
-        ("situation", "unchanged", "note"),
+        ("situation", "unchanged", "notes"),
         [
-            pytest.param(_Situation(), [2], "1 title to check again", id="touched"),
-            pytest.param(_Situation(imported_into=99), [1, 2], "none", id="not-in-the-library"),
+            pytest.param(_Situation(), [2], ["1 title to check again"], id="touched"),
+            pytest.param(_Situation(imported_into=99), [1, 2], ["none"], id="not-in-the-library"),
+            pytest.param(_Situation(imported_into=99, checkpoint=_GAP), [], [_GAP_NOTE], id="history-gap"),
+            pytest.param(_Situation(detect_activity=False), [1, 2], [], id="detection-off"),
+            pytest.param(_Situation(ignore_update_times=True), [], [], id="ignoring-update-times"),
             pytest.param(
-                _Situation(imported_into=99, checkpoint=_GAP),
-                [],
-                "history gap - checking every title again",
-                id="history-gap",
-            ),
-            pytest.param(_Situation(detect_activity=False), [1, 2], None, id="detection-off"),
-            pytest.param(_Situation(ignore_update_times=True), [], None, id="ignoring-update-times"),
-            pytest.param(
-                _Situation(imported_into=None, check_again=frozenset({2})), [1], "none", id="start-of-run-hook"
+                _Situation(imported_into=None, check_again=frozenset({2})), [1], ["none"], id="start-of-run-hook"
             ),
         ],
     )
     def test_a_run_checks_again_the_titles_its_history_read_and_start_of_run_hook_name(
-        self, situation: _Situation, unchanged: list[int], note: str | None
+        self, situation: _Situation, unchanged: list[int], notes: list[str]
     ) -> None:
         config = make_config(
             url="http://sonarr",
@@ -153,7 +151,7 @@ class TestWhatARunChecksAgain:
         drive_arr_run(deps, lambda services: _CachedLibrary(services, history, situation.check_again))
 
         assert _shown_unchanged(recording) == unchanged
-        assert _activity_note(recording) == note
+        assert _activity_notes(recording) == notes
 
     def test_a_checkpoint_held_by_an_unreachable_seadex_replays_its_history_on_the_next_healthy_run(self) -> None:
         # The run that found SeaDex unreachable checked nothing, so the file imported into series 1 still drives a
@@ -170,7 +168,28 @@ class TestWhatARunChecksAgain:
         drive_arr_run(healthy, lambda services: _CachedLibrary(services, history, frozenset()))
 
         assert _shown_unchanged(recording) == [2]
-        assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint(history[0].date, history[0].id)
+
+    def test_a_history_gap_has_one_run_check_every_title_again_and_the_next_none(self) -> None:
+        # Sonarr wrote nothing since the checkpoint, so only the first run's own read brings it back in reach. Both are
+        # real runs, as only a real run's stores are saved.
+        cache = _cache_left_unchanged(_GAP)
+        recording = install_recording_hub()
+
+        for _ in range(2):
+            deps = make_run_deps(cache_store=cache, qbit=FakeQbit().client(), seadex=FakeSeaDexSource(_ENTRIES))
+            drive_arr_run(deps, lambda services: _CachedLibrary(services, [], frozenset()))
+
+        assert _activity_notes(recording) == [_GAP_NOTE, "none"]
+
+    def test_a_run_stores_a_checkpoint_though_sonarr_wrote_nothing(self) -> None:
+        # Stored by each run, the checkpoint stays in reach however long Sonarr writes nothing. The run is a real one,
+        # as only a real run's stores are saved.
+        cache = _cache_left_unchanged()
+        deps = make_run_deps(cache_store=cache, qbit=FakeQbit().client(), seadex=FakeSeaDexSource(_ENTRIES))
+
+        drive_arr_run(deps, lambda services: _CachedLibrary(services, [], frozenset()))
+
+        assert cache.get_history_checkpoint(Arr.SONARR) is not None
 
 
 _OLDER_SELECTION = "an-older-selection"
