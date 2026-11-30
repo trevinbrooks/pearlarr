@@ -193,6 +193,16 @@ class TestSonarrCheckTitleBeforeTheGrab:
         assert run.no_releases_calls == []
 
 
+def test_a_grab_names_the_series_the_title_and_the_groups_of_the_files_it_replaces() -> None:
+    # Sonarr holds the title's one episode, S01E02, in SubsPlease's release.
+    held = sonarr_ep(1, 2, release_group="SubsPlease")
+
+    run = sonarr_grab_run([EP1, held])
+
+    (req,) = run.grab_requests
+    assert (req.arr_title, req.title_name, req.replaced_groups) == ("Show", "Show Cour 2", ("SubsPlease",))
+
+
 class TestSonarrCheckTitlePendingImportUpdates:
     """A Sonarr grab places each listed torrent under the title's window.
 
