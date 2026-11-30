@@ -4,14 +4,14 @@
 The Sonarr checks share series 7 and the one torrent its title lists, and `sonarr_grab_run` drives a check of it.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import override
 
 from seadex import EntryRecord
 
 from pearlarr.anilist_client import AniListBody
-from pearlarr.arr_models import ArrFiles, SonarrEpisode, SonarrSeries
+from pearlarr.arr_models import ArrFiles, ParsedFileInfo, SonarrEpisode, SonarrSeries
 from pearlarr.arr_run_services import ArrRunDeps, ArrRunServices
 from pearlarr.arr_run_state import ArrRunState, Title
 from pearlarr.cache import AbstractCacheStore, CachedTitleUpdate
@@ -58,6 +58,11 @@ GRAB_URL = "https://nyaa.si/1"
 
 GRAB_FILES = ("Show - 01 [1080p].mkv", "Show - 02 [1080p].mkv")
 """The torrent's two files, named as the season's first two episodes."""
+
+GRAB_PARSES: Mapping[str, ParsedFileInfo] = {
+    name: parsed_info(season=1, episodes=(n,)) for n, name in enumerate(GRAB_FILES, start=1)
+}
+"""Sonarr's parse of each of `GRAB_FILES`, as the season's first and second episodes."""
 
 EP1 = sonarr_ep(1, 1, ep_id=101, episode_file_id=0)
 """Series 7's first episode, on row 101 with no file."""
@@ -381,10 +386,9 @@ def sonarr_grab_run(
         seadex=FakeSeaDexSource({5: entry} if unread.seadex else entries, unreachable=unread.seadex),
         anilist_client=ScriptedAniListClient("Show Cour 2", failing=unread.anilist_ids),
     )
-    parses = {name: parsed_info(season=1, episodes=(n,)) for n, name in enumerate(GRAB_FILES, start=1)}
     sonarr = PerSeriesSonarrClient({7: episodes, 8: [SERIES_8_E2]}, candidates=[])
     sonarr.all_series_return = [SERIES_7, SERIES_8]
-    sonarr.parse_fn = parses.get
+    sonarr.parse_fn = GRAB_PARSES.get
     sonarr_checking(run, sonarr, deps).check_title(SERIES_7, 5, TITLE_5)
     return run
 

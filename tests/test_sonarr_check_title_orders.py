@@ -28,7 +28,6 @@ from .builders import (
     make_release,
     make_run_deps,
     make_torrent_record,
-    parsed_info,
     rg_group,
     sonarr_ep,
     stored_orders,
@@ -40,6 +39,7 @@ from .title_check_builders import (
     EP1,
     EP2,
     GRAB_FILES,
+    GRAB_PARSES,
     GRAB_URL,
     SERIES_7,
     SERIES_7_DVD,
@@ -74,7 +74,7 @@ def _check_title_in_another_order(
         import_wait_mode=ImportWaitMode.BLOCKING,
     )
     sonarr = sonarr_listing(run.cache_store, SERIES_7_DVD, rows)
-    sonarr.parse_fn = {name: parsed_info(season=1, episodes=(n,)) for n, name in enumerate(GRAB_FILES, start=1)}.get
+    sonarr.parse_fn = GRAB_PARSES.get
     deps = make_run_deps(config=make_config(ignore_unmonitored=ignore_unmonitored), cache_store=run.cache_store)
     sonarr_checking(run, sonarr, deps).check_title(SERIES_7_DVD, 5, TitleMapping(anilist_id=5))
     return run
