@@ -19,7 +19,7 @@ from pearlarr.config import Arr
 from pearlarr.file_paths import normalize_file_name
 from pearlarr.mappings import MappingSource, TitleMapping
 from pearlarr.output import Severity
-from pearlarr.pending_import import PendingImport
+from pearlarr.pending_import import OwnedAtGrab, PendingImport
 from pearlarr.releases import SeadexDict, SkipReason
 from pearlarr.sonarr_strategy import SonarrStrategy
 from pearlarr.wait_types import ImportWaitMode
@@ -206,7 +206,7 @@ def test_a_grab_names_the_series_the_title_and_the_groups_of_the_files_it_replac
 class TestSonarrCheckTitlePendingImportUpdates:
     """A Sonarr grab places each listed torrent under the title's window.
 
-    A stored torrent is placed as its pending import's leftover.
+    A stored torrent is placed as its pending import's leftover. Each update carries the plan's guards.
     """
 
     def test_a_stored_torrent_is_placed_as_its_pending_imports_leftover(self) -> None:
@@ -337,6 +337,15 @@ class TestSonarrCheckTitlePendingImportUpdates:
 
         (req,) = run.grab_requests
         assert req.pending_import_updates["h1"].file_map == {normalize_file_name(name): (10209,)}
+
+    def test_a_grabs_pending_import_update_carries_the_plans_guards(self) -> None:
+        # With no file of NAN0's in Sonarr, a real plan finds the group owned.
+        guards = OwnedAtGrab(entry_groups=("NAN0",))
+
+        run = sonarr_grab_run([EP1, EP2], guards=guards)
+
+        (req,) = run.grab_requests
+        assert req.pending_import_updates["h1"].claim.guards == guards
 
     def test_an_unread_listing_places_nothing_and_skips_the_release(self) -> None:
         run = sonarr_grab_run([EP1, EP2], unread=Unread(seadex=True))
