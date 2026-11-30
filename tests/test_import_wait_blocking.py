@@ -451,6 +451,24 @@ class TestBlockingWaitRowDiscriminator:
         assert run.stats.imported == 0
 
 
+class TestBlockingWaitRowName:
+    """A wait row carries its torrent's name and its claims' coverages apart."""
+
+    def test_an_imported_row_carries_the_torrents_name_and_its_claims_coverages(self) -> None:
+        mgr = make_orchestration_manager(
+            qbit=FakeQbit(TORRENT_H_COMPLETE),
+            strategy=RecordingStrategy(attempts=[attempt_result(all_done=True)]),
+            stored_pending_imports=[pending_import(infohash="h", claimed_coverage="S01 E05")],
+        )
+
+        result = mgr.run_blocking()
+
+        assert result is not None
+        assert [(row.name, row.coverages, row.outcome) for row in result.rows] == [
+            (f"Show{SEP}SubGroup", ("S01 E05",), Outcome.IMPORTED)
+        ]
+
+
 @dataclass(frozen=True)
 class _Bar:
     """A downloading row's download bar as the wait screen shows it."""

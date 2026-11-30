@@ -120,7 +120,7 @@ def _notifier() -> Notifier:
 def _result() -> WaitResult:
     return WaitResult(
         (
-            WaitOutcomeRow("Frieren", Outcome.IMPORTED),
+            WaitOutcomeRow("Frieren · SubsPlease", Outcome.IMPORTED, ("S01 E01-E28",)),
             WaitOutcomeRow("Apothecary Diaries", Outcome.IMPORTED),
             WaitOutcomeRow("Spy x Family", Outcome.DOWNLOAD_TIMED_OUT),
             WaitOutcomeRow("Bleach TYBW", Outcome.DOWNLOAD_ERRORED),
@@ -156,7 +156,7 @@ def test_push_wait_summary_posts_to_webhook(hook: respx.Route) -> None:
         "failed": 1,
         "elapsed_s": 4264,
         "rows": [
-            {"label": "Frieren", "outcome": "IMPORTED", "word": "imported"},
+            {"label": "Frieren · SubsPlease · S01 E01-E28", "outcome": "IMPORTED", "word": "imported"},
             {"label": "Apothecary Diaries", "outcome": "IMPORTED", "word": "imported"},
             {"label": "Spy x Family", "outcome": "DOWNLOAD_TIMED_OUT", "word": "timed out"},
             {"label": "Bleach TYBW", "outcome": "DOWNLOAD_ERRORED", "word": "errored"},
@@ -210,14 +210,14 @@ def test_push_wait_summary_goes_to_both_discord_and_the_webhook(discord: respx.R
 
 
 def test_push_wait_summary_builds_discord_embed(discord: respx.Route) -> None:
-    assert _notifier().push_wait_summary(arr=Arr.RADARR, result=_result()) is True
+    assert _notifier().push_wait_summary(arr=Arr.SONARR, result=_result()) is True
 
     embed = _embed_posted(discord)
-    assert embed.title == "Radarr wait complete"
+    assert embed.title == "Sonarr wait complete"
     assert embed.description == "2 imported · 1 left · 1 failed · 1h 11m 04s"
-    # Imported rows list the name alone. Left and failed rows carry the outcome's detail.
+    # Imported rows list the label alone. Left and failed rows carry the outcome's detail.
     assert embed.fields == (
-        EmbedField(name="Imported (2)", value="Apothecary Diaries\nFrieren"),
+        EmbedField(name="Imported (2)", value="Apothecary Diaries\nFrieren · SubsPlease · S01 E01-E28"),
         EmbedField(name="Left for the next run (1)", value="Spy x Family - download timed out; left for the next run"),
         EmbedField(name="Failed (1)", value="Bleach TYBW - download errored; left for the next run"),
     )

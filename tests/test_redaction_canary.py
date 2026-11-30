@@ -195,7 +195,7 @@ class TestNotifierFailureWarnings:
 
     @staticmethod
     def _result() -> WaitResult:
-        return WaitResult(rows=(WaitOutcomeRow(label="Frieren S01", outcome=Outcome.IMPORTED),), elapsed_s=12.5)
+        return WaitResult(rows=(WaitOutcomeRow(name="Frieren S01", outcome=Outcome.IMPORTED),), elapsed_s=12.5)
 
     def test_discord_failure_warning_names_the_key_not_the_url(self) -> None:
         recording = install_recording_hub()

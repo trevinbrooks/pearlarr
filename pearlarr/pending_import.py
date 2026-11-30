@@ -391,6 +391,13 @@ class TitleClaim:
         )
 
 
+def display_label_of(name: str, coverages: Iterable[str]) -> str:
+    """A label as a pending import's reads (`PendingImport.display_label`): the name, then the coverages joined."""
+
+    joined = ", ".join(coverages)
+    return f"{name} · {joined}" if joined else name
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PendingImport:
     """One torrent awaiting import: its whole file map and every title's claim on it.
@@ -511,15 +518,23 @@ class PendingImport:
         return claim
 
     @property
+    def display_name(self) -> str:
+        """The label's name: `names · group`, every claim named, the infohash when none has a title."""
+
+        name = " & ".join(dict.fromkeys(claim.title for claim in self.claims if claim.title)) or self.infohash
+        return f"{name} · {self.release_group}" if self.release_group else name
+
+    @property
+    def claimed_coverages(self) -> tuple[str, ...]:
+        """Each claim's coverage, in claim order, each once."""
+
+        return tuple(dict.fromkeys(claim.claimed_coverage for claim in self.claims if claim.claimed_coverage))
+
+    @property
     def display_label(self) -> str:
         """The wait region/outcome line/report row label: `names · group[ · claimed coverage]`, every claim named."""
 
-        base = " & ".join(dict.fromkeys(claim.title for claim in self.claims if claim.title)) or self.infohash
-        if self.release_group:
-            base = f"{base} · {self.release_group}"
-        if slices := ", ".join(dict.fromkeys(c.claimed_coverage for c in self.claims if c.claimed_coverage)):
-            base = f"{base} · {slices}"
-        return base
+        return display_label_of(self.display_name, self.claimed_coverages)
 
     def row_ids(self) -> frozenset[int]:
         """Every Sonarr row id the pending import holds: the file map's, and each claim's window and preowned ids."""
