@@ -277,7 +277,7 @@ def test_push_wait_summary_lists_the_files_left_for_hand_import_under_their_row(
 
 def test_push_wait_summary_says_why_order_only_files_are_left_for_hand_import(discord: respx.Route) -> None:
     row = WaitOutcomeRow(
-        "Show Ending · grp · S04 E01-E12", Outcome.PARTIAL, left_for_hand_import=order_only_hand_import_files()
+        "Show Ending · grp", Outcome.PARTIAL, ("S04 E01-E12",), left_for_hand_import=order_only_hand_import_files()
     )
 
     assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult((row,), elapsed_s=15)) is True
@@ -291,10 +291,15 @@ def test_push_wait_summary_says_why_order_only_files_are_left_for_hand_import(di
     )
 
 
-def _nothing_placed(label: str, name: str) -> WaitOutcomeRow:
-    """A one-file torrent of `label` whose file no episode took, so it is left for a hand import."""
+def _nothing_placed(name: str, coverage: str, file: str) -> WaitOutcomeRow:
+    """A one-file torrent of `name` whose file no episode took, so it is left for a hand import.
 
-    return WaitOutcomeRow(label, Outcome.NOTHING_PLACED, left_for_hand_import=files_left_for_hand_import(name))
+    With nothing placed, its claim covers every episode the title is checked against.
+    """
+
+    return WaitOutcomeRow(
+        name, Outcome.NOTHING_PLACED, (coverage,), left_for_hand_import=files_left_for_hand_import(file)
+    )
 
 
 def test_push_wait_summary_says_a_releases_torrents_once_with_their_files_in_order(discord: respx.Route) -> None:
@@ -313,8 +318,8 @@ def test_push_wait_summary_says_a_releases_torrents_once_with_their_files_in_ord
         "[Chihiro] Futsutsuka na Akujo dewa Gozaimasu ga- Suuguu Chouso Torikae Den - 06 [1080p HEVC AAC][5B13D9AF].mkv",
     )
     rows = (
-        WaitOutcomeRow("Shakugan no Shana · Doki · S01 E01-E24", Outcome.IMPORTED),
-        *(_nothing_placed("Though I Am an Inept Villainess · Chihiro · S01 E01-E11", name) for name in finished),
+        WaitOutcomeRow("Shakugan no Shana · Doki", Outcome.IMPORTED, ("S01 E01-E24",)),
+        *(_nothing_placed("Though I Am an Inept Villainess · Chihiro", "S01 E01-E11", file) for file in finished),
     )
 
     assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult(rows, elapsed_s=872)) is True
@@ -344,30 +349,90 @@ def test_push_wait_summary_says_a_releases_torrents_once_with_their_files_in_ord
 
 
 @pytest.mark.parametrize(
-    ("finished", "field"),
+    ("episodes", "field"),
     [
-        # A torrent per episode names its own episode once its file is placed, so a release's imports sit together
-        # in episode order, E99 before E100, not in the order the downloads finished around another title's.
+        # A torrent per episode, in the order the downloads finished.
         pytest.param(
-            [
-                "One Piece · SubsPlease · S21 E100",
-                "One Piece · SubsPlease · S21 E98",
-                "Mushoku Tensei: Jobless Reincarnation · SubsPlease · S01 E01-E11",
-                "One Piece · SubsPlease · S21 E101",
-                "One Piece · SubsPlease · S21 E99",
-            ],
+            [10, 9, 4, 3, 1, 6, 7, 2, 11, 8, 5],
+            EmbedField("Imported (11)", "Though I Am an Inept Villainess · Chihiro · S01 E01-E11 · 11 torrents"),
+            id="every-episode",
+        ),
+        pytest.param(
+            [2, 7, 1],
+            EmbedField("Imported (3)", "Though I Am an Inept Villainess · Chihiro · S01 E01-E02, E07 · 3 torrents"),
+            id="a-gap",
+        ),
+    ],
+)
+def test_push_wait_summary_says_a_releases_torrents_on_one_line_over_the_episodes_they_cover(
+    discord: respx.Route, episodes: list[int], field: EmbedField
+) -> None:
+    rows = tuple(
+        WaitOutcomeRow("Though I Am an Inept Villainess · Chihiro", Outcome.IMPORTED, (f"S01 E{n:02d}",))
+        for n in episodes
+    )
+
+    assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult(rows, elapsed_s=872)) is True
+    assert _embed_posted(discord).fields == (field,)
+
+
+@pytest.mark.parametrize(
+    ("arr", "rows", "field"),
+    [
+        # A batch of a season AniList splits in two, claimed by both halves on one Sonarr series. Its claims read
+        # apart, in claim order, not as "S01 E01-E25".
+        pytest.param(
+            Arr.SONARR,
+            (
+                WaitOutcomeRow(
+                    "SPY x FAMILY & SPY x FAMILY Part 2 · SubsPlease", Outcome.IMPORTED, ("S01 E01-E12", "S01 E13-E25")
+                ),
+            ),
+            EmbedField("Imported (1)", "SPY x FAMILY & SPY x FAMILY Part 2 · SubsPlease · S01 E01-E12, S01 E13-E25"),
+            id="several-coverages",
+        ),
+        pytest.param(
+            Arr.RADARR,
+            (WaitOutcomeRow("Children who Chase Lost Voices · THORA", Outcome.IMPORTED),) * 2,
+            EmbedField("Imported (2)", "Children who Chase Lost Voices · THORA · 2 torrents"),
+            id="a-movies-torrents",
+        ),
+    ],
+)
+def test_push_wait_summary_says_torrents_without_one_coverage_by_their_label(
+    discord: respx.Route, arr: Arr, rows: tuple[WaitOutcomeRow, ...], field: EmbedField
+) -> None:
+    assert _notifier().push_wait_summary(arr=arr, result=WaitResult(rows, elapsed_s=872)) is True
+    assert _embed_posted(discord).fields == (field,)
+
+
+@pytest.mark.parametrize(
+    ("rows", "field"),
+    [
+        # A release's torrents left for different reasons are entries of one name, so they sit in episode order,
+        # E99 before E100, not in the order the downloads finished around another title's.
+        pytest.param(
+            (
+                WaitOutcomeRow("One Piece · SubsPlease", Outcome.DOWNLOAD_TIMED_OUT, ("S21 E100",)),
+                WaitOutcomeRow(
+                    "Mushoku Tensei: Jobless Reincarnation · SubsPlease", Outcome.DOWNLOAD_TIMED_OUT, ("S01 E01-E11",)
+                ),
+                WaitOutcomeRow("One Piece · SubsPlease", Outcome.STILL_IMPORTING, ("S21 E99",)),
+            ),
             EmbedField(
-                "Imported (5)",
-                "Mushoku Tensei: Jobless Reincarnation · SubsPlease · S01 E01-E11\n"
-                "One Piece · SubsPlease · S21 E98\n"
-                "One Piece · SubsPlease · S21 E99\n"
-                "One Piece · SubsPlease · S21 E100\n"
-                "One Piece · SubsPlease · S21 E101",
+                "Left for the next run (3)",
+                "Mushoku Tensei: Jobless Reincarnation · SubsPlease · S01 E01-E11"
+                " - download timed out; left for the next run\n"
+                "One Piece · SubsPlease · S21 E99 - still importing; left for the next run\n"
+                "One Piece · SubsPlease · S21 E100 - download timed out; left for the next run",
             ),
             id="a-releases-episodes",
         ),
         pytest.param(
-            ["SPY x FAMILY · SubsPlease · S01 E01-E12", "Shakugan no Shana · Doki · S01 E01-E24"],
+            (
+                WaitOutcomeRow("SPY x FAMILY · SubsPlease", Outcome.IMPORTED, ("S01 E01-E12",)),
+                WaitOutcomeRow("Shakugan no Shana · Doki", Outcome.IMPORTED, ("S01 E01-E24",)),
+            ),
             EmbedField(
                 "Imported (2)", "Shakugan no Shana · Doki · S01 E01-E24\nSPY x FAMILY · SubsPlease · S01 E01-E12"
             ),
@@ -375,22 +440,20 @@ def test_push_wait_summary_says_a_releases_torrents_once_with_their_files_in_ord
         ),
     ],
 )
-def test_push_wait_summary_lists_a_sections_torrents_in_order_of_their_names(
-    discord: respx.Route, finished: list[str], field: EmbedField
+def test_push_wait_summary_lists_a_sections_torrents_in_order_of_their_labels(
+    discord: respx.Route, rows: tuple[WaitOutcomeRow, ...], field: EmbedField
 ) -> None:
-    rows = tuple(WaitOutcomeRow(label, Outcome.IMPORTED) for label in finished)
-
     assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult(rows, elapsed_s=872)) is True
     assert _embed_posted(discord).fields == (field,)
 
 
 def test_push_wait_summary_says_a_releases_torrents_apart_when_their_outcomes_differ(discord: respx.Route) -> None:
-    # Both entries have the release's name, so they keep the order they came in. Episode 99 still comes before 100.
-    label = "Boruto: Naruto Next Generations · HorribleSubs · S01 E01-E293"
+    # Both entries have one label, so they keep the order they came in. Episode 99 still comes before 100.
+    name = "Boruto: Naruto Next Generations · HorribleSubs"
     rows = (
-        _nothing_placed(label, "[HorribleSubs] Boruto - Naruto Next Generations - 100 [1080p].mkv"),
-        WaitOutcomeRow(label, Outcome.DOWNLOAD_TIMED_OUT),
-        _nothing_placed(label, "[HorribleSubs] Boruto - Naruto Next Generations - 99 [1080p].mkv"),
+        _nothing_placed(name, "S01 E01-E293", "[HorribleSubs] Boruto - Naruto Next Generations - 100 [1080p].mkv"),
+        WaitOutcomeRow(name, Outcome.DOWNLOAD_TIMED_OUT, ("S01 E01-E293",)),
+        _nothing_placed(name, "S01 E01-E293", "[HorribleSubs] Boruto - Naruto Next Generations - 99 [1080p].mkv"),
     )
 
     assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult(rows, elapsed_s=15)) is True
@@ -405,40 +468,35 @@ def test_push_wait_summary_says_a_releases_torrents_apart_when_their_outcomes_di
 
 
 @pytest.mark.parametrize(
-    ("labels", "names"),
+    ("names", "field_names"),
     [
         # 25 lines of 40 characters and the 24 line breaks between them are 1024 characters.
-        pytest.param(
-            [f"Sousou no Frieren · SubsPlease · S01 E{n:02d}" for n in range(1, 26)],
-            ["Imported (25)"],
-            id="1024-one-field",
-        ),
+        pytest.param([f"Series {n:03d} · Beatrice-Raws" for n in range(1, 26)], ["Imported (25)"], id="1024-one-field"),
         # 27 lines of 37 characters and 26 line breaks are 1025.
         pytest.param(
-            [f"Black Clover · HorribleSubs · S01 E{n:02d}" for n in range(1, 28)],
-            ["Imported (27)", ""],
-            id="1025-two-fields",
+            [f"Series {n:03d} · SubsPlease" for n in range(1, 28)], ["Imported (27)", ""], id="1025-two-fields"
         ),
     ],
 )
 def test_push_wait_summary_runs_a_section_on_into_a_second_field_past_1024_characters(
-    discord: respx.Route, labels: list[str], names: list[str]
+    discord: respx.Route, names: list[str], field_names: list[str]
 ) -> None:
-    rows = tuple(WaitOutcomeRow(label, Outcome.IMPORTED) for label in labels)
+    rows = tuple(WaitOutcomeRow(name, Outcome.IMPORTED, ("S01 E01-E12",)) for name in names)
 
     assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult(rows, elapsed_s=15)) is True
-    assert [field.name for field in _embed_posted(discord).fields] == names
+    assert [field.name for field in _embed_posted(discord).fields] == field_names
 
 
 def _backlog(outcome: Outcome, numbers: range) -> tuple[WaitOutcomeRow, ...]:
     """A row with `outcome` for each numbered title, as a big wait's backlog has."""
 
-    return tuple(WaitOutcomeRow(f"Show {n:03d} · SubsPlease · S01 E01-E12", outcome) for n in numbers)
+    return tuple(WaitOutcomeRow(f"Show {n:03d} · SubsPlease", outcome, ("S01 E01-E12",)) for n in numbers)
 
 
 _GINTAMA_BATCH = WaitOutcomeRow(
-    "Gintama · Okay-Subs · S01 E01-E49",
+    "Gintama · Okay-Subs",
     Outcome.NOTHING_PLACED,
+    ("S01 E01-E49",),
     left_for_hand_import=files_left_for_hand_import(
         *(f"[Okay-Subs] Gintama - {n:02d} (BD 1080p HEVC FLAC 2.0).mkv" for n in range(1, 50))
     ),
@@ -464,8 +522,8 @@ _GINTAMA_BATCH = WaitOutcomeRow(
         pytest.param(
             (
                 _GINTAMA_BATCH,
-                WaitOutcomeRow("Kaiju No. 8 · SubsPlease · S01 E01-E12", Outcome.DOWNLOAD_TIMED_OUT),
-                WaitOutcomeRow("Sakamoto Days · SubsPlease · S01 E01-E11", Outcome.DOWNLOAD_TIMED_OUT),
+                WaitOutcomeRow("Kaiju No. 8 · SubsPlease", Outcome.DOWNLOAD_TIMED_OUT, ("S01 E01-E12",)),
+                WaitOutcomeRow("Sakamoto Days · SubsPlease", Outcome.DOWNLOAD_TIMED_OUT, ("S01 E01-E11",)),
             ),
             ["Left for the next run (3)", ""],
             # The second field has room for file 34 but not for the count after it, so the count takes its place.
