@@ -11,7 +11,7 @@ What a run checks again by the read, and stores of it for the next run, is in `t
 """
 
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 
@@ -26,7 +26,7 @@ from pearlarr.cache import HistoryCheckpoint
 from pearlarr.config import Arr
 
 from .builders import FakeCacheStore, make_logger, pending_import
-from .fakes import CaptureHandler
+from .fakes import debug_logger
 
 _NOW = datetime(2026, 7, 6, 12, 0, 0, tzinfo=UTC)
 """The time every read runs at."""
@@ -75,11 +75,6 @@ class _History:
     def __call__(self, date: str) -> list[HistoryRecord] | None:
         self.asked_from.append(date)
         return self.records
-
-
-def _activity_reader(cache: FakeCacheStore | None = None) -> tuple[ArrActivityReader, FakeCacheStore]:
-    cache = cache if cache is not None else FakeCacheStore()
-    return ArrActivityReader(Arr.SONARR, cache, make_logger()), cache
 
 
 def _cache_holding(checkpoint: HistoryCheckpoint | None) -> FakeCacheStore:
@@ -275,40 +270,21 @@ class TestTheCheckpoint:
         assert cache.get_history_checkpoint(Arr.SONARR) == _EARLIER_READ
 
 
-class TestRead:
-    """`ArrActivityReader.read` windows/dedups history queries off the stored checkpoint, clamping bad or future dates to a full rescan, and filters touched ids by event type."""
+class TestAFailedRead:
+    """A failed read names nothing and leaves only a debug line, as the fetch has warned of the failure already.
 
-    def test_fetch_failure_fails_open(self) -> None:
-        logger = make_logger()
-        logger.setLevel(logging.DEBUG)
-        capture = CaptureHandler()
-        logger.addHandler(capture)
-        cache = FakeCacheStore()
-        activity = ArrActivityReader(Arr.SONARR, cache, logger)
-        try:
-            scan = activity.read(_History(None), now=_NOW)
-        finally:
-            logger.removeHandler(capture)
+    What checkpoint it leaves is in `TestTheCheckpoint`.
+    """
 
-        assert scan.touched == frozenset()
-        assert scan.rescan_all is False
-        # The fetch helper (arr_http) owns the operator-facing warning. The reader
-        # leaves only a debug line, so one failure never warns twice.
-        assert not any(r.levelno == logging.WARNING for r in capture.records)
-        assert any(r.levelno == logging.DEBUG for r in capture.records)
-        # No pending checkpoint either: commit is a no-op.
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) is None
+    def test_a_failed_read_names_nothing_even_with_a_checkpoint_beyond_reach(self) -> None:
+        # It doesn't have every title checked again either. The checkpoint, left as it was, has the next read do that.
+        scan = _reader(_cache_holding(_BEYOND_REACH)).read(_History(None), now=_NOW)
 
-    def test_fetch_failure_on_a_gap_keeps_the_gap_detectable(self) -> None:
-        # Fail-open beats rescan: nothing this run, but the untouched checkpoint
-        # re-detects the gap next run.
-        activity, cache = _activity_reader()
-        stored = HistoryCheckpoint(format_history_date(_NOW - timedelta(days=40)), 1)
-        cache.put_history_checkpoint(Arr.SONARR, stored)
+        assert scan == ActivityRead(touched=frozenset(), rescan_all=False)
 
-        scan = activity.read(_History(None), now=_NOW)
+    def test_a_failed_read_leaves_only_a_debug_line(self, caplog: pytest.LogCaptureFixture) -> None:
+        reader = ArrActivityReader(Arr.SONARR, FakeCacheStore(), debug_logger("pearlarr-activity-test"))
 
-        assert scan.rescan_all is False
-        activity.stage_checkpoint()
-        assert cache.get_history_checkpoint(Arr.SONARR) == stored
+        reader.read(_History(None), now=_NOW)
+
+        assert [record.levelno for record in caplog.records] == [logging.DEBUG]
