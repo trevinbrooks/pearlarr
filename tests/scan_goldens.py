@@ -74,7 +74,7 @@ def _brow(message: str, key: str, value: str | Text, style: str) -> Line:
 
 
 def torrent_text(name: str | None, group: str, *, dry: bool) -> str | Text:
-    """The summary "torrent" value exactly as the reporter builds it."""
+    """The summary "torrent" value as the summary's grabbed block builds it."""
 
     dim = "grey50"
     return group_highlight(name, group, group_style=dim if dry else "cyan", base_style=dim if dry else "green")
@@ -326,8 +326,7 @@ ACTION_DOWNLOADING_NO_WAIT_LINES: tuple[Line, ...] = (
     ),
 )
 
-# Mixed outcomes render grouped - all added, then all already in qBittorrent - regardless
-# of results order (accepted Band-D delta, OLD interleaved in results order).
+# A grab with both outcomes lists its added releases before the ones already in qBittorrent.
 ACTION_MIXED = GrabAction(
     status=GrabStatus.GRABBING,
     groups=_FRESH_GROUPS,
