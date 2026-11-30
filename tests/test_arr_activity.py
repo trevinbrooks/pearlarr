@@ -25,10 +25,7 @@ from pearlarr.arr_models import HistoryRecord
 from pearlarr.cache import HistoryCheckpoint
 from pearlarr.config import Arr
 
-from .builders import (
-    FakeCacheStore,
-    make_logger,
-)
+from .builders import FakeCacheStore, make_logger, pending_import
 from .fakes import CaptureHandler
 
 _NOW = datetime(2026, 7, 6, 12, 0, 0, tzinfo=UTC)
@@ -42,6 +39,9 @@ _EARLIER_READ = HistoryCheckpoint("2026-07-06T10:00:00Z", 12)
 
 _BEYOND_REACH = HistoryCheckpoint("2026-05-27T12:00:00Z", 4)
 """A checkpoint forty days old, from further back than a read reaches."""
+
+_OUR_GRAB = "3e5bd0c4a1f27e98b6d4c0a7f2e1b9d85c3a6f40"
+"""The infohash of a torrent pearlarr grabbed."""
 
 
 def _record(
@@ -154,6 +154,74 @@ class TestWhereAReadAsksFrom:
         assert scan == ActivityRead(touched=frozenset(), rescan_all=True)
 
 
+class TestWhatAReadNames:
+    """A read names the item of each record it hasn't seen of a file change there: an import, or a delete.
+
+    A delete an upgrade made doesn't count. An import of pearlarr's own grab does, as the arr may import only part of
+    a grab.
+    """
+
+    @pytest.mark.parametrize(
+        ("arr", "event"),
+        [
+            pytest.param(Arr.SONARR, "downloadFolderImported", id="sonarr-import-of-a-download"),
+            pytest.param(Arr.SONARR, "seriesFolderImported", id="sonarr-import-from-the-series-folder"),
+            pytest.param(Arr.SONARR, "episodeFileDeleted", id="sonarr-delete"),
+            pytest.param(Arr.RADARR, "movieFolderImported", id="radarr-import"),
+            pytest.param(Arr.RADARR, "movieFileDeleted", id="radarr-delete"),
+        ],
+    )
+    def test_an_import_or_a_delete_names_its_item(self, arr: Arr, event: str) -> None:
+        reader = _reader(FakeCacheStore(), arr=arr)
+
+        assert reader.read(_History([_record(1, item_id=5, event=event)]), now=_NOW).touched == frozenset({5})
+
+    @pytest.mark.parametrize(
+        ("arr", "event"),
+        [
+            pytest.param(Arr.SONARR, "downloadFolderImported", id="sonarr"),
+            pytest.param(Arr.RADARR, "movieFolderImported", id="radarr"),
+        ],
+    )
+    def test_an_import_of_pearlarrs_own_grab_names_its_item(self, arr: Arr, event: str) -> None:
+        # Its pending import makes the grab pearlarr's. The arr sends the infohash in upper case.
+        cache = FakeCacheStore()
+        cache.put_pending_import_row(arr, _OUR_GRAB, pending_import(infohash=_OUR_GRAB).to_json())
+        history = _History([_record(1, item_id=5, event=event, download_id=_OUR_GRAB.upper())])
+
+        assert _reader(cache, arr=arr).read(history, now=_NOW).touched == frozenset({5})
+
+    @pytest.mark.parametrize("event", ["grabbed", "episodeFileRenamed", "downloadFailed", "downloadIgnored"])
+    def test_an_event_that_changes_no_file_names_nothing(self, event: str) -> None:
+        reader = _reader(FakeCacheStore())
+
+        assert reader.read(_History([_record(1, item_id=5, event=event)]), now=_NOW).touched == frozenset()
+
+    def test_a_delete_an_upgrade_made_names_nothing_whatever_the_case(self) -> None:
+        # The upgrade's import names the item. Sonarr writes the reason as "Upgrade".
+        reader = _reader(FakeCacheStore())
+        history = _History(
+            [
+                _record(1, item_id=1, event="episodeFileDeleted", reason="Upgrade"),
+                _record(2, item_id=2, event="episodeFileDeleted", reason="upgrade"),
+            ],
+        )
+
+        assert reader.read(history, now=_NOW).touched == frozenset()
+
+    def test_a_record_already_seen_is_skipped(self) -> None:
+        # Asking from before its checkpoint, the read gets again the records the earlier read saw, up to its 12.
+        reader = _reader(_cache_holding(_EARLIER_READ))
+        history = _History([_record(11, item_id=1), _record(12, item_id=2), _record(13, item_id=3)])
+
+        assert reader.read(history, now=_NOW).touched == frozenset({3})
+
+    def test_a_record_of_no_series_names_nothing(self) -> None:
+        reader = _reader(FakeCacheStore())
+
+        assert reader.read(_History([_record(1, item_id=0)]), now=_NOW).touched == frozenset()
+
+
 class TestTheCheckpoint:
     """Once staged, a read's checkpoint is the newest record it read, so the next read skips what this one saw.
 
@@ -209,83 +277,6 @@ class TestTheCheckpoint:
 
 class TestRead:
     """`ArrActivityReader.read` windows/dedups history queries off the stored checkpoint, clamping bad or future dates to a full rescan, and filters touched ids by event type."""
-
-    def test_id_cursor_dedup_skips_already_seen_records(self) -> None:
-        activity, cache = _activity_reader()
-        cache.put_history_checkpoint(Arr.SONARR, HistoryCheckpoint(format_history_date(_NOW), 10))
-        fetch = _History([_record(9, item_id=1), _record(10, item_id=1), _record(11, item_id=2)])
-
-        assert activity.read(fetch, now=_NOW).touched == frozenset({2})
-
-    def test_event_type_filtering(self) -> None:
-        activity, _ = _activity_reader()
-        fetch = _History(
-            [
-                _record(1, item_id=1, event="grabbed"),
-                _record(2, item_id=2, event="episodeFileRenamed"),
-                _record(3, item_id=3, event="downloadFailed"),
-                _record(4, item_id=4, event="downloadIgnored"),
-                _record(5, item_id=5, event="downloadFolderImported"),
-                _record(6, item_id=6, event="seriesFolderImported"),
-                _record(7, item_id=7, event="movieFolderImported"),
-                _record(8, item_id=8, event="episodeFileDeleted"),
-                _record(9, item_id=9, event="movieFileDeleted", reason="MissingFromDisk"),
-            ],
-        )
-
-        assert activity.read(fetch, now=_NOW).touched == frozenset({5, 6, 7, 8, 9})
-
-    def test_upgrade_reason_delete_suppressed_both_casings(self) -> None:
-        activity, cache = _activity_reader()
-        fetch = _History(
-            [
-                _record(1, item_id=1, event="episodeFileDeleted", reason="upgrade"),
-                _record(2, item_id=2, event="episodeFileDeleted", reason="Upgrade"),
-            ],
-        )
-
-        assert activity.read(fetch, now=_NOW).touched == frozenset()
-        # The window was non-empty, so the cursor still advances on commit.
-        activity.stage_checkpoint()
-        checkpoint = cache.get_history_checkpoint(Arr.SONARR)
-        assert checkpoint is not None
-        assert checkpoint.last_id == 2
-
-    @pytest.mark.parametrize(
-        ("arr", "event"),
-        [(Arr.SONARR, "downloadFolderImported"), (Arr.RADARR, "movieFolderImported")],
-    )
-    def test_pearlarrs_grab_import_touches_its_item(self, arr: Arr, event: str) -> None:
-        # A pending grab of pearlarr's is set up so a re-added filter on pearlarr's grabs fails here: the arr may import
-        # only part of a grab.
-        cache = FakeCacheStore()
-        cache.put_pending_import_row(arr, "beef01", {"infohash": "beef01"})
-        activity = ArrActivityReader(arr, cache, make_logger())
-        fetch = _History(
-            [
-                _record(1, item_id=1, event=event, download_id="BEEF01"),  # pending grab
-                _record(2, item_id=2, event=event, download_id="cafe00"),  # someone else's grab
-            ],
-        )
-
-        assert activity.read(fetch, now=_NOW).touched == frozenset({1, 2})
-
-    def test_committed_pearlarrs_grab_import_is_not_touched_again(self) -> None:
-        # The committed cursor dedups the overlap's replay, so the next run re-checks nothing.
-        activity, cache = _activity_reader()
-        cache.put_pending_import_row(Arr.SONARR, "beef01", {"infohash": "beef01"})
-        records = [_record(1, item_id=2, download_id="BEEF01")]
-
-        assert activity.read(_History(records), now=_NOW).touched == frozenset({2})
-        activity.stage_checkpoint()
-        next_run, _ = _activity_reader(cache)
-        assert next_run.read(_History(records), now=_NOW).touched == frozenset()
-
-    def test_item_id_zero_dropped(self) -> None:
-        activity, _ = _activity_reader()
-        fetch = _History([_record(1, item_id=0), _record(2, item_id=6)])
-
-        assert activity.read(fetch, now=_NOW).touched == frozenset({6})
 
     def test_fetch_failure_fails_open(self) -> None:
         logger = make_logger()
