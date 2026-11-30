@@ -105,7 +105,13 @@ class TestLoosePermissions:
             pytest.param(0o600, False, id="owner-only"),
         ],
     )
-    def test_a_config_others_can_read_is_loose(self, tmp_path: Path, mode: int, *, loose: bool) -> None:
+    def test_a_config_is_loose_when_anyone_but_its_owner_can_read_it(
+        self,
+        tmp_path: Path,
+        mode: int,
+        *,
+        loose: bool,
+    ) -> None:
         path = _config_file(tmp_path, "")
         path.chmod(mode)
         assert config_permissions_loose(str(path)) is loose
@@ -152,7 +158,10 @@ class TestOlderFiles:
                 "log_level",
                 id="misspelled-log-level",
             ),
-            pytest.param("imports:\n  mode: hardlink\n", "import_mode", id="import-mode-that-never-was"),
+            # `mode` is import_mode's older name: the load renames it, and the value is refused under the new name.
+            pytest.param(
+                "imports:\n  mode: hardlink\n", "import_mode", id="older-key-name-with-a-value-that-never-was"
+            ),
         ],
     )
     def test_a_value_that_was_never_valid_is_refused_in_a_file_with_no_version(
@@ -335,7 +344,7 @@ class TestChoices:
 
 @dataclass(frozen=True)
 class _Floor:
-    """A number setting's floor: the lowest value it takes, and the value past it that it refuses."""
+    """A number setting's floor: the lowest value it takes, and the value below it that it refuses."""
 
     group: str
     key: str
@@ -359,10 +368,10 @@ _FLOORS = [
 
 
 class TestNumberFloors:
-    """Each number setting has a floor, and a value past it is refused by name.
+    """Each number setting has a floor, and a value below it is refused by name.
 
     Where 0 is taken it means something: no sleep between queries, no cap on torrents added, mappings downloaded
-    every run, no extra wait-screen refreshes. Elsewhere a 0 would make a wait or a poll spin, so it is refused.
+    every run, no extra wait-screen refreshes. Every other setting refuses 0.
     """
 
     @pytest.mark.parametrize("floor", _FLOORS)
@@ -371,7 +380,7 @@ class TestNumberFloors:
         assert loaded.model_dump()[floor.group][floor.key] == floor.taken
 
     @pytest.mark.parametrize("floor", _FLOORS)
-    def test_a_value_past_the_floor_is_refused_by_name(self, floor: _Floor) -> None:
+    def test_a_value_below_the_floor_is_refused_by_name(self, floor: _Floor) -> None:
         with pytest.raises(ValidationError, match=floor.key):
             AppConfig.model_validate({floor.group: {floor.key: floor.refused}})
 
@@ -511,9 +520,9 @@ class TestSecrets:
     """The api keys, the qBittorrent password and the webhook URLs are masked everywhere but where they are used."""
 
     _RAW: ClassVar[dict[str, Json]] = {
-        "sonarr": {"url": "http://localhost:8989", "api_key": "5f2a9c0e7b1d"},
+        "sonarr": {"api_key": "5f2a9c0e7b1d"},
         "radarr": {"api_key": "a7c1e3f5b9d2"},
-        "qbittorrent": {"host": "http://localhost:8080", "username": "pearlarr", "password": "hunter2"},
+        "qbittorrent": {"password": "hunter2"},
         "notifications": {"discord_url": _DISCORD_WEBHOOK, "wait_webhook_url": _NTFY_WEBHOOK},
     }
     _SECRETS = ("5f2a9c0e7b1d", "a7c1e3f5b9d2", "hunter2", "made-up-token", "made-up-topic")
@@ -584,8 +593,9 @@ class TestSelectionHash:
         assert make_config(**{setting: value}).selection_hash() == make_config().selection_hash()
 
     def test_the_order_ids_are_listed_in_leaves_the_hash_alone(self) -> None:
-        # These two ids share a slot in a small set, so the set gives them back in an order that follows the order
-        # they were listed in. The hash sorts every set, which also keeps tracker names, whose set order changes
-        # with each process, from moving it between restarts.
-        listed = make_config(ignore_anilist_ids=[113415, 1535]).selection_hash()
-        assert make_config(ignore_anilist_ids=[1535, 113415]).selection_hash() == listed
+        # These two ids share a slot in a small set, so the set's order follows the order they were listed in.
+        # Tracker names change order with each process.
+        one = make_config(ignore_anilist_ids=[113415, 1535])
+        other = make_config(ignore_anilist_ids=[1535, 113415])
+        assert list(one.seadex.ignore_anilist_ids) != list(other.seadex.ignore_anilist_ids)
+        assert one.selection_hash() == other.selection_hash()
