@@ -7,6 +7,10 @@ Pearlarr is a fork of [bbtufty/seadexarr](https://github.com/bbtufty/seadexarr).
 
 ## [Unreleased]
 
+### Fixed
+
+- The Discord wait summary says a title's torrents from one group that ended the same way on one line, over the episodes they cover together, such as `S01 E01-E11 · 11 torrents`. Before, each torrent that covered its own episodes had its own line.
+
 ## [1.6.3] - 2026-11-27
 
 ### Fixed

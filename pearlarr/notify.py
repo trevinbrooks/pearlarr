@@ -15,6 +15,7 @@ import httpx
 from seadex import EntryRecord
 
 from .config import Arr
+from .coverage import coverage_keys, coverage_string
 from .discord import (
     COLOR_DEFERRED,
     COLOR_FAILED,
@@ -29,7 +30,8 @@ from .file_names import natural_key
 from .output import hub_warn
 from .output.console_text import count_noun, human_bytes, long_duration
 from .output.wait_lines import hand_import_names, hand_import_sentences
-from .releases import Release, SeadexDict
+from .pending_import import display_label_of
+from .releases import EpisodeKey, Release, SeadexDict
 from .torrent_service import AddStatus, GrabResult
 from .wait_types import OutcomeKind
 from .wait_view import WaitOutcomeRow, WaitResult
@@ -79,7 +81,7 @@ def _wait_color(result: WaitResult) -> int:
 
 
 def _says(row: WaitOutcomeRow) -> str:
-    """What a summary row says after its name: nothing for an import, else why it didn't import."""
+    """What a summary row says after its label: nothing for an import, else why it didn't import."""
 
     if row.outcome.kind is OutcomeKind.IMPORTED:
         return ""
@@ -92,35 +94,50 @@ def _says(row: WaitOutcomeRow) -> str:
 
 @dataclass(frozen=True, slots=True)
 class _WaitEntry:
-    """A section's rows that read the same, said once."""
+    """A section's rows that say the same, said once (`_wait_entries`)."""
 
     label: str
+    """The rows' name and the episodes they cover together, or for rows that keep their label, that label."""
     says: str
-    """What the rows say after their name (`_says`)."""
+    """What the rows say after their label (`_says`)."""
     torrents: int
     files: tuple[str, ...]
     """The files the rows left for a hand import, a line each."""
 
     @property
     def lead(self) -> str:
-        """The name, with how many torrents when it stands for more than one, then what they say."""
+        """The label, with how many torrents when it stands for more than one, then what they say."""
 
         label = self.label if self.torrents == 1 else f"{self.label} · {self.torrents} torrents"
         return f"{label} - {self.says}" if self.says else label
 
 
 def _wait_entries(rows: Sequence[WaitOutcomeRow]) -> list[_WaitEntry]:
-    """A section's rows as entries, one for each name and what it says, in order of their names.
+    """A section's rows as entries, in order of their labels.
 
-    A release Pearlarr grabbed as a torrent per episode can give each torrent the release's name, so they read as
-    one, or each its own episode, so they sit together in episode order and not in the order they finished. Entries
-    of one name keep the order their first rows came in.
+    Rows of one name that say the same, each with one coverage that reads back (`coverage_keys`), are one entry over
+    the episodes they cover together. Every other row keeps its label, and those of one label that say the same are
+    one entry. Entries of one label keep the order their first rows came in.
     """
 
-    same: dict[tuple[str, str], list[WaitOutcomeRow]] = {}
+    joined: dict[tuple[str, str], tuple[list[WaitOutcomeRow], list[EpisodeKey]]] = {}
+    kept: dict[tuple[str, str], list[WaitOutcomeRow]] = {}
     for row in rows:
-        same.setdefault((row.label, _says(row)), []).append(row)
-    entries = [_WaitEntry(label, says, len(group), _file_lines(group)) for (label, says), group in same.items()]
+        # A torrent's several coverages can be on several series, whose numbers don't add up.
+        episodes = coverage_keys(row.coverages[0]) if len(row.coverages) == 1 else None
+        if episodes is None:
+            kept.setdefault((row.label, _says(row)), []).append(row)
+        else:
+            group, covered = joined.setdefault((row.name, _says(row)), ([], []))
+            group.append(row)
+            covered += episodes
+    entries = [
+        *(
+            _WaitEntry(display_label_of(name, (coverage_string(covered),)), says, len(group), _file_lines(group))
+            for (name, says), (group, covered) in joined.items()
+        ),
+        *(_WaitEntry(label, says, len(group), _file_lines(group)) for (label, says), group in kept.items()),
+    ]
     return sorted(entries, key=lambda entry: natural_key(entry.label.casefold()))
 
 
@@ -482,8 +499,8 @@ class Notifier:
     def _wait_fields(result: WaitResult, *, room: int) -> tuple[EmbedField, ...]:
         """A section per outcome kind (imported / left / failed), if any, its name counting its torrents.
 
-        Imported rows list just the name. Left and failed rows carry the outcome's human detail (the reason the
-        torrent didn't import) and any file left for a hand import. Rows that read the same are said once
+        Imported rows list just the label. Left and failed rows carry the outcome's human detail (the reason the
+        torrent didn't import) and any file left for a hand import. Rows that say the same are said once
         (`_wait_entries`). A section runs on into a second field with no name, which Discord shows with no header.
         `room` is what the embed's total leaves for the fields, and three sections of two full fields would pass
         it, so each section fits in what the ones before it left.
