@@ -20,6 +20,7 @@ from .output import (
     WaitSnapshot,
     emit_to_hub,
 )
+from .pending_import import display_label_of
 from .wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome, OutcomeKind
 
 
@@ -27,12 +28,21 @@ from .wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome, Outcom
 class WaitOutcomeRow:
     """One finished torrent's result."""
 
-    label: str
+    name: str
+    """The torrent's titles and group (`PendingImport.display_name`)."""
     outcome: Outcome
+    coverages: tuple[str, ...] = ()
+    """Each claim's coverage (`PendingImport.claimed_coverages`)."""
     carried_over: bool = False
     """Whether the pending import predates this run. A fresh grab tallies as `grabbed`, never `imported`."""
     left_for_hand_import: LeftForHandImport = NO_HAND_IMPORT_FILES
     """On the `NOTHING_PLACED` and `PARTIAL` outcomes, the files in the folder left for a hand import."""
+
+    @property
+    def label(self) -> str:
+        """The torrent's label, as its pending import's reads."""
+
+        return display_label_of(self.name, self.coverages)
 
 
 @dataclass(frozen=True, slots=True)

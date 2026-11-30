@@ -885,11 +885,12 @@ class WaitPass:
         # Store effects precede the finished frame and the result row (apply_outcome's contract).
         self._mgr.apply_outcome(pending, outcome, carried_over=row.carried_over)
         row.view_finished(outcome, self._clock.monotonic(), detail)
-        # Read back from the finished frame, so the frame stays the one source of the row's facts.
+        # The hand-import files are read back from the finished frame, so the frame stays their one source.
         self.results.append(
             WaitOutcomeRow(
-                label=pending.display_label,
+                name=pending.display_name,
                 outcome=outcome,
+                coverages=pending.claimed_coverages,
                 carried_over=row.carried_over,
                 left_for_hand_import=row.view.left_for_hand_import,
             )
