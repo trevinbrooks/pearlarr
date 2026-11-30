@@ -5,7 +5,8 @@ The reader asks the arr's history for the records since its checkpoint, from a l
 two clocks may differ. With no checkpoint it asks from as far back as it reaches. A checkpoint from further back
 than that, or one it can't read, has it ask from there too and have every title checked again, since the history it
 skips may hide a change. It skips the records it has already seen and names the items a file change touched,
-pearlarr's own grabs among them. A failed read names nothing and leaves the checkpoint as it was.
+pearlarr's own grabs among them. It leaves a checkpoint of its own time and the newest record it has seen, so a quiet
+arr's stays in reach. A failed read names nothing and leaves the checkpoint as it was.
 
 What a run checks again by the read, and stores of it for the next run, is in `test_arr_run_recheck`.
 """
@@ -30,7 +31,7 @@ _FURTHEST_BACK = "2026-06-06T12:00:00Z"
 """Thirty days before `_NOW`, as far back as a read asks."""
 
 _EARLIER_READ = HistoryCheckpoint("2026-07-06T10:00:00Z", 12)
-"""The checkpoint an earlier read left: its newest record, 12, came two hours before `_NOW`."""
+"""The checkpoint a read two hours before `_NOW` left, the newest record it had seen 12."""
 
 _BEYOND_REACH = HistoryCheckpoint("2026-05-27T12:00:00Z", 4)
 """A checkpoint forty days old, from further back than a read reaches."""
@@ -44,15 +45,17 @@ def _record(
     *,
     item_id: int = 1,
     event: str = "downloadFolderImported",
-    date: str = "2026-07-06T10:00:00Z",
     download_id: str | None = None,
     reason: str | None = None,
 ) -> HistoryRecord:
-    """Sonarr's history record `record_id`, by default of a file imported into series `item_id` two hours before `_NOW`."""
+    """Sonarr's history record `record_id`, by default of a file imported into series `item_id`.
+
+    Each is dated two hours before `_NOW`. A read takes no account of a record's date.
+    """
 
     return HistoryRecord(
         id=record_id,
-        date=date,
+        date="2026-07-06T10:00:00Z",
         item_id=item_id,
         event_type=event,
         download_id=download_id,
@@ -115,7 +118,7 @@ class TestWhereAReadAsksFrom:
         [
             pytest.param(_EARLIER_READ, "2026-07-05T08:00:00Z", False, id="recent-checkpoint"),
             pytest.param(None, _FURTHEST_BACK, False, id="no-checkpoint"),
-            # Sonarr's clock may run ahead of pearlarr's.
+            # The clock may have been set back since the read that left it.
             pytest.param(
                 HistoryCheckpoint("2026-07-06T13:00:00Z", 12),
                 "2026-07-05T10:00:00Z",
@@ -123,7 +126,7 @@ class TestWhereAReadAsksFrom:
                 id="checkpoint-ahead-of-the-clock",
             ),
             pytest.param(_BEYOND_REACH, _FURTHEST_BACK, True, id="checkpoint-beyond-reach"),
-            # Empty, the date of a record Sonarr sent without one. The reader never stores it.
+            # A date the reader can't read. No read stores one, so only an edited cache holds it.
             pytest.param(HistoryCheckpoint("", 12), _FURTHEST_BACK, True, id="checkpoint-with-no-date"),
         ],
     )
@@ -213,55 +216,44 @@ class TestWhatAReadNames:
 
 
 class TestTheCheckpoint:
-    """Once staged, a read's checkpoint is the newest record it read, so the next read skips what this one saw.
+    """Once staged, a read's checkpoint is the read's own time and the newest record it has seen.
 
-    A read with nothing new leaves the checkpoint as it was, and so does one whose newest record has no date.
+    The next read skips what this one saw. The time is the read's and not the record's, so the checkpoint of an arr
+    that writes nothing for a month stays in reach. A failed read leaves the checkpoint as it was.
     """
 
     @pytest.mark.parametrize(
-        "checkpoint",
+        ("checkpoint", "records", "newest_seen"),
         [
-            pytest.param(None, id="first-read"),
-            # It moves though this read has every title checked again, so the next read is in reach of it.
-            pytest.param(_BEYOND_REACH, id="checkpoint-beyond-reach"),
+            # The newest record changes no file, and the next read still skips it.
+            pytest.param(None, [_record(5), _record(7, event="grabbed")], 7, id="first-read"),
+            pytest.param(_EARLIER_READ, [], 12, id="no-record"),
+            pytest.param(_EARLIER_READ, [_record(11)], 12, id="only-a-record-already-seen"),
+            # With no record seen yet, the next read skips none.
+            pytest.param(None, [], 0, id="first-read-of-an-empty-history"),
+            # These reads have every title checked again. The next is in reach of the checkpoint, and doesn't.
+            pytest.param(_BEYOND_REACH, [], 4, id="checkpoint-beyond-reach"),
+            pytest.param(_BEYOND_REACH, [_record(5)], 5, id="checkpoint-beyond-reach-and-a-new-record"),
         ],
     )
-    def test_the_checkpoint_moves_to_the_newest_record_read(self, checkpoint: HistoryCheckpoint | None) -> None:
-        # The newest record changes no file, and the next read still skips it.
+    def test_a_read_leaves_a_checkpoint_of_its_own_time_and_the_newest_record_seen(
+        self, checkpoint: HistoryCheckpoint | None, records: list[HistoryRecord], newest_seen: int
+    ) -> None:
         cache = _cache_holding(checkpoint)
-        reader = _reader(cache)
-        reader.read(_History([_record(5), _record(7, event="grabbed", date="2026-07-06T11:00:00Z")]), now=_NOW)
-
-        reader.stage_checkpoint()
-
-        assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T11:00:00Z", 7)
-
-    @pytest.mark.parametrize(
-        "records",
-        [
-            pytest.param([], id="no-record"),
-            pytest.param([_record(11)], id="only-a-record-already-seen"),
-            pytest.param(None, id="failed-read"),
-        ],
-    )
-    def test_a_read_with_nothing_new_leaves_the_checkpoint_as_it_was(self, records: list[HistoryRecord] | None) -> None:
-        cache = _cache_holding(_EARLIER_READ)
         reader = _reader(cache)
         reader.read(_History(records), now=_NOW)
 
         reader.stage_checkpoint()
 
-        assert cache.get_history_checkpoint(Arr.SONARR) == _EARLIER_READ
+        assert cache.get_history_checkpoint(Arr.SONARR) == HistoryCheckpoint("2026-07-06T12:00:00Z", newest_seen)
 
-    def test_a_newest_record_with_no_date_is_named_but_not_made_the_checkpoint(self) -> None:
-        # A checkpoint with no date is one the reader can't read, which would have the next read check every title.
+    def test_a_failed_read_leaves_the_checkpoint_as_it_was(self) -> None:
         cache = _cache_holding(_EARLIER_READ)
         reader = _reader(cache)
+        reader.read(_History(None), now=_NOW)
 
-        scan = reader.read(_History([_record(13, item_id=5, date="")]), now=_NOW)
         reader.stage_checkpoint()
 
-        assert scan.touched == frozenset({5})
         assert cache.get_history_checkpoint(Arr.SONARR) == _EARLIER_READ
 
 

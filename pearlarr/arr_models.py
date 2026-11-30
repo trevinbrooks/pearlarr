@@ -482,7 +482,7 @@ class QueueRecord(ApiModel):
 
 
 class HistoryRecord(ApiModel):
-    """One arr `HistoryResource` record, reduced to what the activity read uses."""
+    """One arr `HistoryResource` record, reduced to what pearlarr reads of it."""
 
     id: ZeroInt = 0
     """The per-arr autoincrement, doubling as the monotone cursor."""

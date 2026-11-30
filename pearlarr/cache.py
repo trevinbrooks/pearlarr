@@ -438,10 +438,11 @@ class CachedTitle:
 
 @dataclass(frozen=True, slots=True)
 class HistoryCheckpoint:
-    """One arr's history cursor: the last-seen record's date + monotone id."""
+    """One arr's history cursor: when its history was last read + the last-seen record's monotone id."""
 
     since_date: str
-    """The raw ISO8601 stamp of the newest seen record (arr-clock domain)."""
+    """The time of the read that left it, by pearlarr's clock (ISO8601 UTC). The next read asks from a little before
+    it. An older cache may hold the arr's own stamp of its newest record here."""
     last_id: int
     """The per-arr autoincrement id, for strict `record.id > last_id` dedup across the re-query overlap."""
 
