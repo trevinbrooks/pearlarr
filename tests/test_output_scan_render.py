@@ -10,6 +10,7 @@ rule for diagnostics.
 """
 
 import logging
+from dataclasses import replace
 
 import pytest
 
@@ -17,6 +18,7 @@ from pearlarr.config import Arr
 from pearlarr.log import LOG_NAME
 from pearlarr.output import (
     Accent,
+    ArrRunSummaryReady,
     Diagnostic,
     GrabAction,
     GrabFailed,
@@ -121,6 +123,7 @@ from .scan_goldens import (
     UNREACHABLE_ROW,
     UNREACHABLE_STATUS_DETAIL,
     Line,
+    srow,
 )
 
 
@@ -329,6 +332,16 @@ class TestBuilders:
             (SUMMARY_WAIT_OFF, SUMMARY_WAIT_OFF_LINES),
         ):
             assert _as_lines(arr_run_summary_lines(event)) == expected
+
+    def test_a_wait_counter_at_zero_shows_no_row_with_the_wait_on(self) -> None:
+        event = ArrRunSummaryReady(summary=replace(SUMMARY_MINIMAL.summary, wait_mode_on=True))
+        assert _as_lines(arr_run_summary_lines(event)) == SUMMARY_MINIMAL_LINES
+
+    def test_warnings_without_errors_color_the_issues_row_yellow(self) -> None:
+        event = ArrRunSummaryReady(summary=replace(SUMMARY_MINIMAL.summary, warnings=2))
+        # The issues row is the last before the closing rule.
+        issues = _as_lines(arr_run_summary_lines(event))[-2]
+        assert issues == srow("  issues       : 2 warnings, 0 errors", "issues", "2 warnings, 0 errors", style="yellow")
 
     def test_accent_style_covers_every_accent(self) -> None:
         assert {accent: accent_style(accent) for accent in Accent} == {
