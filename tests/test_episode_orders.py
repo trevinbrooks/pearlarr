@@ -1373,7 +1373,7 @@ def test_a_title_checked_on_orders_skyhook_could_not_refresh_is_checked_again_on
     first = cache.get_cached_title(Arr.SONARR, 500)
     assert _checked(recording) == [500]
     assert first is not None
-    assert first.coverage == "S01 E01-E03"
+    assert (first.coverage, first.url) == ("S01 E01-E03", "https://releases.moe/500")
 
 
 @pytest.mark.parametrize(
@@ -1403,7 +1403,7 @@ def test_a_title_sonarrs_order_has_no_episode_of_warns_once_and_is_cached() -> N
     second = cache.get_cached_title(Arr.SONARR, 600)
     assert diagnostic_messages(recording, Severity.WARNING) == [_NO_EPISODE_IN_THE_ORDER]
     assert second is not None
-    assert (second.updated_at is not None, second.coverage) == (True, "")
+    assert (second.updated_at is not None, second.coverage, second.url) == (True, "", "https://releases.moe/600")
     assert second.numbering == SeriesNumbering("dvd", 2)
 
 
