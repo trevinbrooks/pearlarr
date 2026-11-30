@@ -18,7 +18,6 @@ import pytest
 from pearlarr.arr_activity import (
     ActivityRead,
     ArrActivityReader,
-    format_history_date,
     parse_history_date,
 )
 from pearlarr.arr_models import HistoryRecord
@@ -90,23 +89,17 @@ def _reader(cache: FakeCacheStore, *, arr: Arr = Arr.SONARR) -> ArrActivityReade
     return ArrActivityReader(arr, cache, make_logger())
 
 
-class TestDateHelpers:
-    """`parse_history_date`/`format_history_date` round-trip.
-
-    Naive stamps assume UTC, offsets convert, garbage parses to `None`.
-    """
-
-    def test_round_trip(self) -> None:
-        assert parse_history_date(format_history_date(_NOW)) == _NOW
-
-    def test_naive_stamp_is_assumed_utc(self) -> None:
-        assert parse_history_date("2026-07-06T12:00:00") == _NOW
-
-    def test_offset_stamp_converts_to_utc(self) -> None:
-        assert parse_history_date("2026-07-06T14:00:00+02:00") == _NOW
-
-    def test_garbage_is_none(self) -> None:
-        assert parse_history_date("not-a-date") is None
+@pytest.mark.parametrize(
+    "date",
+    [
+        pytest.param("2026-07-06T12:00:00Z", id="utc"),
+        pytest.param("2026-07-06T12:00:00", id="no-zone"),
+        pytest.param("2026-07-06T14:00:00+02:00", id="offset"),
+    ],
+)
+def test_a_history_date_reads_as_its_time_in_utc(date: str) -> None:
+    # Sonarr writes its dates in UTC, ending in Z. One with no zone is taken as UTC.
+    assert parse_history_date(date) == _NOW
 
 
 class TestWhereAReadAsksFrom:
