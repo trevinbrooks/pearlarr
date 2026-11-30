@@ -66,7 +66,7 @@ from pearlarr.runlock import single_instance_lock
 from pearlarr.wait_types import ImportWaitMode
 
 from .builders import write_cache_db
-from .fakes import RecordingHub, TtyStringIO, install_recording_hub, strip_ansi
+from .fakes import TtyStringIO, install_recording_hub, strip_ansi
 
 
 def _starter_text() -> str:
@@ -133,13 +133,6 @@ def _invoke_offline(*args: str) -> Result:
         result = CliRunner().invoke(pearlarr_cli, list(args))
     assert not web.called
     return result
-
-
-@pytest.fixture
-def recording() -> RecordingHub:
-    """A recording hub in place of the default for the test."""
-
-    return install_recording_hub()
 
 
 class TestCacheRoundTrip:
@@ -512,7 +505,8 @@ def _config_with(*, sonarr: bool = False, radarr: bool = False) -> AppConfig:
 class TestConfiguredArrs:
     """Unconfigured arrs: implicit selections skip them, explicit ones refuse."""
 
-    def test_implicit_selection_skips_the_unconfigured_arr(self, recording: RecordingHub) -> None:
+    def test_implicit_selection_skips_the_unconfigured_arr(self) -> None:
+        recording = install_recording_hub()
         kept = configured_arrs(
             [ArrTarget(Arr.RADARR), ArrTarget(Arr.SONARR)],
             _config_with(sonarr=True),
@@ -530,7 +524,8 @@ class TestConfiguredArrs:
         assert skip.origin == LOG_NAME
         assert not skip.file_only
 
-    def test_a_half_configured_arr_warns_by_name(self, recording: RecordingHub) -> None:
+    def test_a_half_configured_arr_warns_by_name(self) -> None:
+        recording = install_recording_hub()
         config = AppConfig.model_validate(
             {"sonarr": {"url": "http://sonarr:8989", "api_key": "k"}, "radarr": {"url": "http://radarr:7878"}},
         )
@@ -582,7 +577,8 @@ class TestConfiguredArrs:
         assert result.exit_code == 1
         assert _lines(result.stdout)[-3:] == [*_SKIP_NOTES, _nothing_configured_line(config)]
 
-    def test_fully_configured_passes_through_unchanged(self, recording: RecordingHub) -> None:
+    def test_fully_configured_passes_through_unchanged(self) -> None:
+        recording = install_recording_hub()
         arrs: list[ArrTarget] = [ArrTarget(Arr.RADARR), ArrTarget(Arr.SONARR, 7)]
         kept = configured_arrs(arrs, _config_with(sonarr=True, radarr=True), explicit=True, config_path="config.yml")
         assert kept == arrs
