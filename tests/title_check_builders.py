@@ -25,7 +25,7 @@ from pearlarr.mappings import (
     ResolvedMappings,
     TitleMapping,
 )
-from pearlarr.pending_import import TitleNames
+from pearlarr.pending_import import OwnedAtGrab, TitleNames
 from pearlarr.pending_import_store import PendingImportStore
 from pearlarr.planner import GrabPlan
 from pearlarr.radarr_strategy import RadarrStrategy
@@ -354,27 +354,32 @@ def sonarr_grab_run(
     store: FakeCacheStore | None = None,
     mode: ImportWaitMode = ImportWaitMode.BLOCKING,
     grab: bool = True,
+    guards: OwnedAtGrab | None = None,
     unread: Unread = Unread(),
 ) -> FakeRunServices:
     """Drive a Sonarr `check_title` for title 5 of series 7, whose rows are `episodes`, in a blocking run unless `mode` says.
 
     The series has mappings for titles 4 and 5 and for the ignored title 6, each with a SeaDex entry. Title 5's lists
     one torrent, of `GRAB_FILES`, which Sonarr parses as the season's first two episodes, and the others list none.
-    The plan grabs it unless `grab` is off. Sonarr also has series 8, with the one row `SERIES_8_E2`. Every source
-    answers but the ones `unread` names. `store` is the cache the run starts with, empty unless given.
+    The plan grabs it unless `grab` is off, and finds `guards`, none unless given. Sonarr also has series 8, with the
+    one row `SERIES_8_E2`. Every source answers but the ones `unread` names. `store` is the cache the run starts with,
+    empty unless given.
     """
 
     torrent = make_torrent_record(infohash="h1", file_names=GRAB_FILES)
     entry = make_entry_record(anilist_id=5, url="https://releases.moe/5", torrents=(torrent,))
     entries = {4: make_entry_record(anilist_id=4), 5: entry, 6: make_entry_record(anilist_id=6)}
     release = make_release(url=GRAB_URL, infohash="h1", files=list(GRAB_FILES), size=[1000] * len(GRAB_FILES))
+    seadex_dict: SeadexDict = {"NAN0": rg_group({GRAB_URL: release})}
     run = FakeRunServices(
         anilist_ids={4: TitleMapping(anilist_id=4), 5: TITLE_5},
         ignored={6: TitleMapping(anilist_id=6)},
         prologue_entry=entry,
         anilist_title="Show Cour 2",
-        seadex_dict={"NAN0": rg_group({GRAB_URL: release})},
+        seadex_dict=seadex_dict,
         plan_marks=frozenset({GRAB_URL}) if grab else frozenset(),
+        # A real plan carries the dict it was handed, so one with guards is made over the same dict.
+        plan_grabs_result=None if guards is None else replace(grab_plan(seadex_dict), guards=guards),
         import_wait_mode=mode,
         cache_store=store,
     )
