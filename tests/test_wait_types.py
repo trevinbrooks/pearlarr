@@ -17,6 +17,10 @@ from pearlarr.wait_types import (
 )
 
 from .builders import HALVES, order_only_hand_import_files
+from .wait_fakes import FakeTorrent
+
+EMPTY_BAR = DownloadProgress(0.0, None, None, None, None)
+"""No progress, and no speed, eta or bytes to show beside it."""
 
 
 @pytest.mark.parametrize(
@@ -63,55 +67,61 @@ def test_the_order_explains_files_only_another_tvdb_order_numbers_while_an_episo
     assert left.explained_by_order is explained
 
 
-class TestSanitizeTorrentDownloadProgress:
-    """The download progress sanitizer's clamps and sentinel conversions, numeric strings included."""
+class TestDownloadBarReading:
+    """A qBittorrent row read as the wait screen's download bar: fraction done, speed, eta, bytes done and total."""
 
     @pytest.mark.parametrize(
-        ("progress", "dlspeed", "eta", "completed", "size", "expected"),
+        ("row", "bar"),
         [
-            # All-None getattr reads reduce to the empty download progress.
-            (None, None, None, None, None, DownloadProgress(0.0, None, None, None, None)),
-            # A clean row passes through untouched.
-            (0.64, 3_200_000, 130, 1_800, 2_900, DownloadProgress(0.64, 3_200_000, 130, 1_800, 2_900)),
-            # NaN progress (float and string) converts to 0.0, not a poisoned bar.
-            (float("nan"), 100, 130, 50, 200, DownloadProgress(0.0, 100, 130, 50, 200)),
-            ("nan", None, None, None, None, DownloadProgress(0.0, None, None, None, None)),
-            # Numeric-string progress parses. Junk converts to 0.0.
-            ("0.75", None, None, None, None, DownloadProgress(0.75, None, None, None, None)),
-            ("fast", None, None, None, None, DownloadProgress(0.0, None, None, None, None)),
-            # Progress clamps to [0, 1] on both ends.
-            (1.5, None, None, None, None, DownloadProgress(1.0, None, None, None, None)),
-            (-0.25, None, None, None, None, DownloadProgress(0.0, None, None, None, None)),
-            # Idle (0) and negative speeds read as "no speed", never a 0 B/s row.
-            (0.5, 0, None, None, None, DownloadProgress(0.5, None, None, None, None)),
-            (0.5, -5, None, None, None, DownloadProgress(0.5, None, None, None, None)),
-            # qBittorrent's 8_640_000 "infinite" eta and a 0/negative eta are unknown.
-            # The last finite second still renders.
-            (0.5, 100, 8_640_000, None, None, DownloadProgress(0.5, 100, None, None, None)),
-            (0.5, 100, 0, None, None, DownloadProgress(0.5, 100, None, None, None)),
-            (0.5, 100, 8_639_999, None, None, DownloadProgress(0.5, 100, 8_639_999, None, None)),
-            # Zero/negative byte counts are unknown, not empty-progress readings.
-            (0.5, None, None, 0, 0, DownloadProgress(0.5, None, None, None, None)),
-            (0.5, None, None, -3, -1, DownloadProgress(0.5, None, None, None, None)),
-            # An over-count clamps done to the total, never a >100% bar.
-            (0.5, None, None, 500, 200, DownloadProgress(0.5, None, None, 200, 200)),
-            # Bytes done without a known total still renders.
-            (0.5, None, None, 100, None, DownloadProgress(0.5, None, None, 100, None)),
+            pytest.param(
+                FakeTorrent(progress=0.64, dlspeed=3_200_000, eta=157, completed=896_000_000, size=1_400_000_000),
+                DownloadProgress(0.64, 3_200_000, 157, 896_000_000, 1_400_000_000),
+                id="downloading",
+            ),
+            # qBittorrent writes a whole-number progress with no decimal point.
+            pytest.param(FakeTorrent(progress=1), DownloadProgress(1.0, None, None, None, None), id="finished"),
+            pytest.param(FakeTorrent(dlspeed=0), EMPTY_BAR, id="stalled"),
+            pytest.param(FakeTorrent(eta=8_640_000), EMPTY_BAR, id="no-estimate"),
+            pytest.param(
+                FakeTorrent(eta=8_639_999),
+                DownloadProgress(0.0, None, 8_639_999, None, None),
+                id="the-second-before-no-estimate",
+            ),
+            pytest.param(FakeTorrent(eta=0), EMPTY_BAR, id="under-a-second-left"),
+            pytest.param(FakeTorrent(completed=0, size=0), EMPTY_BAR, id="a-magnet-before-its-metadata"),
         ],
     )
-    def test_edge_inputs(
-        self,
-        progress: object,
-        dlspeed: object,
-        eta: object,
-        completed: object,
-        size: object,
-        expected: DownloadProgress,
+    def test_a_reading_from_qbittorrent_shows_its_values_with_zeros_and_no_estimate_as_unknown(
+        self, row: FakeTorrent, bar: DownloadProgress
     ) -> None:
-        row = SimpleNamespace(progress=progress, dlspeed=dlspeed, eta=eta, completed=completed, size=size)
+        assert download_progress_of(row) == bar
 
-        assert download_progress_of(row) == expected
-
-    def test_attrless_row_reduces_to_the_empty_download_progress(self) -> None:
-        # The fields are read best-effort off the row: a row lacking them all is the empty download progress.
-        assert download_progress_of(object()) == DownloadProgress(0.0, None, None, None, None)
+    @pytest.mark.parametrize(
+        ("row", "bar"),
+        [
+            # Loose rows: FakeTorrent's types rule most of these out.
+            pytest.param(SimpleNamespace(progress=float("nan")), EMPTY_BAR, id="nan"),
+            pytest.param(SimpleNamespace(progress="nan"), EMPTY_BAR, id="nan-as-text"),
+            pytest.param(
+                SimpleNamespace(progress="0.75"), DownloadProgress(0.75, None, None, None, None), id="a-number-as-text"
+            ),
+            pytest.param(SimpleNamespace(progress="fast"), EMPTY_BAR, id="text-that-is-no-number"),
+            pytest.param(SimpleNamespace(progress=1.5), DownloadProgress(1.0, None, None, None, None), id="past-full"),
+            pytest.param(SimpleNamespace(progress=-0.25), EMPTY_BAR, id="below-empty"),
+            pytest.param(
+                SimpleNamespace(completed=500, size=200),
+                DownloadProgress(0.0, None, None, 200, 200),
+                id="more-done-than-the-total",
+            ),
+            pytest.param(
+                SimpleNamespace(completed=100),
+                DownloadProgress(0.0, None, None, 100, None),
+                id="bytes-done-with-no-total",
+            ),
+            pytest.param(SimpleNamespace(), EMPTY_BAR, id="no-fields"),
+        ],
+    )
+    def test_a_reading_qbittorrent_never_sends_still_gives_a_bar_instead_of_an_error(
+        self, row: SimpleNamespace, bar: DownloadProgress
+    ) -> None:
+        assert download_progress_of(row) == bar
