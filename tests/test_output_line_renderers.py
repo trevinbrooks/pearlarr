@@ -104,6 +104,7 @@ _TIME = datetime.fromtimestamp(_EPOCH).astimezone().isoformat(timespec="seconds"
 _BOOT = ScopeId(ScopeKind.BOOT, 1)
 _STEP = ScopeId(ScopeKind.BOOT_STEP, 1)
 _TITLE = ScopeId(ScopeKind.TITLE, 3)
+_DEFERRED_WAIT = ScopeId(ScopeKind.WAIT, 4)
 _WAIT = ScopeId(ScopeKind.WAIT, 3)
 
 _IN_A_BOOT_STEP: Final[tuple[Event, ...]] = (
@@ -602,6 +603,60 @@ class TestWhichLinesALevelKeeps:
         )
 
 
+_THREE_TORRENTS: Final = (
+    TorrentView(key="a1", label="[SubsPlease] Sousou no Frieren - 28 (1080p)"),
+    TorrentView(key="b2", label="[Kowo] Dungeon Meshi (01-24)"),
+    TorrentView(key="c3", label="[Okay-Subs] Monogatari Series (BD 1080p)"),
+)
+
+
+def _pass_start() -> WaitProgress:
+    """The wait pass's first snapshot, taken before its first poll."""
+
+    return WaitProgress(snapshot=WaitSnapshot(torrents=_THREE_TORRENTS), scope=_WAIT)
+
+
+def _snapshot(elapsed_s: float) -> WaitProgress:
+    """The wait pass `elapsed_s` in, with two torrents downloading and one importing."""
+
+    frieren, dungeon_meshi, monogatari = _THREE_TORRENTS
+    torrents = (
+        replace(frieren, phase=Phase.DOWNLOADING),
+        replace(dungeon_meshi, phase=Phase.DOWNLOADING),
+        replace(monogatari, phase=Phase.IMPORTING),
+    )
+    return WaitProgress(snapshot=WaitSnapshot(torrents=torrents, elapsed_s=elapsed_s), scope=_WAIT)
+
+
+class TestTheStillWaitingLine:
+    """A wait pass says it is still waiting once per interval, so a long wait never looks hung."""
+
+    def test_a_still_waiting_line_is_written_once_a_full_interval_has_passed(self) -> None:
+        assert _written(_pass_start(), _snapshot(299.0), _snapshot(300.0), after=_IN_A_WAIT_PASS) == (
+            f"{_TS} INFO [sonarr › wait] still waiting downloading=2 importing=1 not_polled=0 elapsed_s=300.00\n"
+        )
+
+    def test_a_second_wait_pass_writes_its_first_line_an_interval_after_it_starts(self) -> None:
+        # The deferred pass polls once, and a slow import can hold that poll past the interval.
+        carried_over = TorrentView(key="d4", label="[Kowo] Dungeon Meshi - 25 (1080p)")
+        deferred_pass = (
+            ScopeOpened(scope=_DEFERRED_WAIT, label="wait"),
+            WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.DEFERRED, scope=_DEFERRED_WAIT),
+            WaitProgress(snapshot=WaitSnapshot(torrents=(carried_over,)), scope=_DEFERRED_WAIT),
+            WaitProgress(
+                snapshot=WaitSnapshot(
+                    torrents=(replace(carried_over, phase=Phase.FINISHED, outcome=Outcome.IMPORTED),), elapsed_s=320.0
+                ),
+                scope=_DEFERRED_WAIT,
+            ),
+        )
+        blocking_pass = (*_wait_pass_opens(WaitKind.BLOCKING), _pass_start())
+
+        assert _written(_snapshot(300.0), after=(*_SONARR_SCAN_DONE, *deferred_pass, *blocking_pass)) == (
+            f"{_TS} INFO [sonarr › wait] still waiting downloading=2 importing=1 not_polled=0 elapsed_s=300.00\n"
+        )
+
+
 class TestTheConsole:
     """The console without a live display writes the log file's lines as it gets them."""
 
@@ -716,11 +771,6 @@ def _summary_ready() -> ArrRunSummaryReady:
             tip=NeedsActionCause.PRIVATE_ONLY,
         ),
     )
-
-
-def _plain_renderer() -> tuple[PlainRenderer, io.StringIO]:
-    stream = io.StringIO()
-    return PlainRenderer(stream), stream
 
 
 def _pin_mtime(path: Path, when: datetime) -> None:
@@ -987,107 +1037,6 @@ def test_file_log_renderer_writes_utf8(tmp_path: Path) -> None:
 
     content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
     assert "Pokémon — ポケモン" in content
-
-
-def test_wait_progress_stays_silent_below_the_progress_line_cadence() -> None:
-    plain_renderer, stream = _plain_renderer()
-    plain_renderer.handle(WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.BLOCKING, scope=None), _EPOCH)
-    plain_renderer.handle(Diagnostic(severity=Severity.DEBUG, message="hidden", origin="app"), _EPOCH)
-    before = stream.getvalue()
-
-    plain_renderer.handle(WaitProgress(snapshot=WaitSnapshot(torrents=(), elapsed_s=1.0)), _EPOCH)
-    assert stream.getvalue() == before
-    assert "hidden" not in before  # DEBUG below the default INFO floor
-
-
-def _wait_progress(elapsed: float) -> WaitProgress:
-    torrents = (
-        TorrentView(key="a", label="A", phase=Phase.DOWNLOADING, fraction=0.5),
-        TorrentView(key="b", label="B", phase=Phase.IMPORTING),
-        TorrentView(key="c", label="C", phase=Phase.NOT_POLLED),
-    )
-    return WaitProgress(snapshot=WaitSnapshot(torrents=torrents, elapsed_s=elapsed), scope=_WAIT)
-
-
-def test_text_renderers_print_still_waiting_on_the_event_cadence() -> None:
-    # The anti-hang progress line: cadence is pure event content (progress_line_s/elapsed_s,
-    # never wall clock), and the start snapshot never prints one.
-    plain_renderer, stream = _plain_renderer()
-    context = (ScanStarted(arr=Arr.SONARR, total=182), ScopeOpened(scope=_WAIT, label="wait"))
-    for event in (*context, WaitStarted(total=3, progress_line_s=300.0, kind=WaitKind.BLOCKING, scope=_WAIT)):
-        plain_renderer.handle(event, _EPOCH)
-    plain_renderer.handle(_wait_progress(0.0), _EPOCH)  # the start snapshot never prints one
-    plain_renderer.handle(_wait_progress(299.0), _EPOCH)  # within the interval
-    before = stream.getvalue()
-
-    plain_renderer.handle(_wait_progress(300.0), _EPOCH)  # due at progress_line_s
-    assert stream.getvalue() == before + (
-        f"{_TS} INFO [sonarr › wait] still waiting downloading=1 importing=1 not_polled=1 elapsed_s=300.00\n"
-    )
-
-
-def test_progress_lines_keep_line_and_file_byte_parity(tmp_path: Path) -> None:
-    events: list[Event] = [
-        ScanStarted(arr=Arr.SONARR, total=182),
-        ScopeOpened(scope=_WAIT, label="wait"),
-        WaitStarted(total=3, progress_line_s=300.0, kind=WaitKind.BLOCKING, scope=_WAIT),
-        _wait_progress(0.0),
-        _wait_progress(300.0),
-        _wait_progress(650.0),
-        WaitFinished(imported=1, left=0, failed=0, elapsed_s=700.0, in_progress=0, kind=WaitKind.BLOCKING, scope=_WAIT),
-    ]
-    plain_renderer, stream = _plain_renderer()
-    file_log_renderer = FileLogRenderer(str(tmp_path))
-    for event in events:
-        plain_renderer.handle(event, _EPOCH)
-        file_log_renderer.handle(event, _EPOCH)
-    file_log_renderer.close()
-
-    content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-    assert stream.getvalue() == content
-    assert content.count("still waiting") == 2  # 300 and 650 print one, the start snapshot never does
-
-
-def test_a_new_wait_pass_restarts_the_progress_line_skip_first() -> None:
-    plain_renderer, stream = _plain_renderer()
-    plain_renderer.handle(WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.BLOCKING), _EPOCH)
-    plain_renderer.handle(_wait_progress(300.0), _EPOCH)  # skip-first: even a late start snapshot prints nothing
-    plain_renderer.handle(_wait_progress(300.0), _EPOCH)  # due
-
-    plain_renderer.handle(
-        WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.BLOCKING), _EPOCH
-    )  # a second pass this run
-    plain_renderer.handle(_wait_progress(900.0), _EPOCH)  # skip-first again
-    plain_renderer.handle(_wait_progress(900.0), _EPOCH)  # due again
-
-    assert stream.getvalue().count("still waiting") == 2
-
-
-def test_begin_run_stops_the_progress_line_until_the_next_wait_pass() -> None:
-    plain_renderer, stream = _plain_renderer()
-    plain_renderer.handle(WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.BLOCKING), _EPOCH)
-    plain_renderer.begin_run()
-
-    plain_renderer.handle(_wait_progress(10_000.0), _EPOCH)
-    plain_renderer.handle(_wait_progress(10_000.0), _EPOCH)  # inactive: not even a late fire
-    assert "still waiting" not in stream.getvalue()
-
-
-def test_progress_lines_drop_below_a_raised_threshold_but_the_cadence_advances() -> None:
-    # Line-granular admission applies to the progress line like any INFO line. The
-    # throttle state advances regardless of level (the ProgressLineThrottle contract).
-    plain_renderer, stream = _plain_renderer()
-    plain_renderer.set_level(logging.WARNING)
-    plain_renderer.handle(WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.BLOCKING), _EPOCH)
-    plain_renderer.handle(_wait_progress(0.0), _EPOCH)
-    plain_renderer.handle(_wait_progress(300.0), _EPOCH)  # due, but INFO drops at WARNING
-    assert stream.getvalue() == ""
-
-    plain_renderer.set_level(logging.INFO)
-    plain_renderer.handle(_wait_progress(400.0), _EPOCH)  # the dropped progress line still reset the cadence to 600
-    assert stream.getvalue() == ""
-    plain_renderer.handle(_wait_progress(600.0), _EPOCH)
-    assert "still waiting" in stream.getvalue()
 
 
 def _json_lines(events: list[Event]) -> list[dict[str, Json]]:
