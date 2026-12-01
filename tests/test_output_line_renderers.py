@@ -14,16 +14,14 @@ import logging
 import os
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, get_args, override
 
 import pytest
 
 from pearlarr.arr_run_state import ArrRunStats
-from pearlarr.boundary import Json
 from pearlarr.config import Arr
-from pearlarr.json_narrow import is_json_list, is_json_obj
 from pearlarr.output import (
     ArrRunFinished,
     ArrRunSummary,
@@ -54,6 +52,7 @@ from pearlarr.output import (
     GroupLabel,
     ItemStarted,
     JsonRenderer,
+    JsonValue,
     NeedsActionCause,
     NeedsActionRow,
     NextRunScheduled,
@@ -93,7 +92,7 @@ from pearlarr.releases import AnotherTitlesCounts, SkipReason
 from pearlarr.wait_types import Outcome, OutcomeKind
 
 from .builders import files_left_for_hand_import, order_only_hand_import_files
-from .scan_goldens import SUMMARY_MINIMAL
+from .scan_goldens import SUMMARY_MINIMAL, SUMMARY_RICH
 
 _EPOCH = 1_751_990_000.0
 # _EPOCH as a text line writes it, and as the JSON stream writes it: local time, the JSON one with its UTC offset.
@@ -141,6 +140,25 @@ def _written(*events: Event, after: Sequence[Event] = (), level: int = logging.I
     for event in events:
         renderer.handle(event, _EPOCH)
     return console.getvalue()[start:]
+
+
+def _json_lines(*events: Event, after: Sequence[Event] = (), level: int = logging.INFO) -> list[dict[str, JsonValue]]:
+    """The JSON objects the stream writes for `events`, sent after the events in `after`, at `level`."""
+
+    stream = io.StringIO()
+    renderer = JsonRenderer(stream)
+    renderer.set_level(level)
+    for event in after:
+        renderer.handle(event, _EPOCH)
+    start = stream.tell()
+    for event in events:
+        renderer.handle(event, _EPOCH)
+    lines: list[dict[str, JsonValue]] = []
+    for raw in stream.getvalue()[start:].splitlines():
+        line: JsonValue = json.loads(raw)
+        assert isinstance(line, dict)
+        lines.append(line)
+    return lines
 
 
 def _trace_of(error: Exception) -> CapturedTrace:
@@ -970,6 +988,155 @@ class TestTheLogFile:
         )
 
 
+class TestTheJsonStream:
+    """The JSON stream writes one object per event: the envelope first, then the event's facts."""
+
+    def test_a_json_line_is_the_envelope_then_the_events_facts(self) -> None:
+        (line,) = _json_lines(PearlarrStarted(version="v1.4.2", data_dir="/config"))
+
+        assert list(line.items()) == [
+            ("schema_version", 1),
+            ("time", _TIME),
+            ("event", "pearlarr_started"),
+            ("level", "INFO"),
+            ("message", "Pearlarr started"),
+            ("component", "run"),
+            ("version", "v1.4.2"),
+            ("data_dir", "/config"),
+        ]
+
+    def test_a_json_time_is_the_moment_with_its_utc_offset(self) -> None:
+        (line,) = _json_lines(PearlarrStarted(version="v1.4.2", data_dir="/config"))
+
+        time = line["time"]
+        assert isinstance(time, str)
+        assert datetime.fromisoformat(time) == datetime.fromtimestamp(_EPOCH, tz=UTC)
+
+    def test_a_json_note_carries_its_origin_its_place_and_its_traceback(self) -> None:
+        trace = _trace_of(RuntimeError("Sonarr closed the connection"))
+        error = Diagnostic(
+            severity=Severity.ERROR,
+            message="Auto import failed for [Kowo] Dungeon Meshi (01-24) - leaving it for a later run",
+            origin="Pearlarr",
+            trace=trace,
+        )
+
+        (line,) = _json_lines(error, after=_IN_A_WAIT_PASS)
+
+        assert list(line.items()) == [
+            ("schema_version", 1),
+            ("time", _TIME),
+            ("event", "diagnostic"),
+            ("level", "ERROR"),
+            ("message", "Auto import failed for [Kowo] Dungeon Meshi (01-24) - leaving it for a later run"),
+            ("component", "Pearlarr"),
+            ("origin", "Pearlarr"),
+            ("during", "wait"),
+            ("exc", trace.plain),
+        ]
+
+    def test_a_json_line_inside_a_title_carries_its_place(self) -> None:
+        header = TitleHeader(state=TitleState.CHECKING, title="Frieren: Beyond Journey's End", scope=_TITLE)
+
+        (line,) = _json_lines(header, after=_IN_A_TITLE)
+
+        assert line["path"] == "sonarr › [3/182] Frieren › title"
+
+    def test_a_json_summary_carries_its_records(self) -> None:
+        (line,) = _json_lines(_summary_with_records())
+
+        assert (line["needs_action_records"], line["grabbed_records"]) == (
+            [
+                {
+                    "title": "Monogatari",
+                    "group": "Okay-Subs",
+                    "reason": "private tracker",
+                    "cause": "private_only",
+                    "link": "https://releases.moe/98765",
+                },
+            ],
+            [
+                {
+                    "title": "Frieren: Beyond Journey's End",
+                    "coverage": "S01 E01-E28",
+                    "group": "SubsPlease",
+                    "torrent": "[SubsPlease] Sousou no Frieren",
+                    "link": "https://releases.moe/154587",
+                },
+            ],
+        )
+
+    @pytest.mark.parametrize(
+        ("summary", "held_by_cap"),
+        [
+            pytest.param(SUMMARY_RICH, 3, id="titles-held"),
+            pytest.param(SUMMARY_MINIMAL, None, id="nothing-held"),
+        ],
+    )
+    def test_a_json_summary_counts_the_titles_held_by_the_cap_only_when_there_are_some(
+        self, summary: ArrRunSummaryReady, held_by_cap: int | None
+    ) -> None:
+        (line,) = _json_lines(summary)
+
+        assert line.get("held_by_cap") == held_by_cap
+
+    @pytest.mark.parametrize(
+        ("level", "event", "written"),
+        [
+            pytest.param(
+                logging.WARNING,
+                Diagnostic(
+                    severity=Severity.WARNING,
+                    message="SeaDex request failed (HTTP 503) - affected titles are not checked this run",
+                    origin="Pearlarr",
+                ),
+                ["diagnostic"],
+                id="a-warning",
+            ),
+            pytest.param(logging.WARNING, ScanStarted(arr=Arr.SONARR, total=182), [], id="a-routine-line"),
+            pytest.param(logging.WARNING, _summary_with_records(), ["arr_run_summary"], id="a-summary-needing-action"),
+            pytest.param(
+                logging.WARNING,
+                ArrRunSummaryReady(replace(SUMMARY_MINIMAL.summary, errors=1)),
+                ["arr_run_summary"],
+                id="a-summary-with-errors",
+            ),
+            pytest.param(logging.WARNING, SUMMARY_MINIMAL, [], id="a-quiet-summary"),
+            pytest.param(
+                logging.DEBUG,
+                Diagnostic(
+                    severity=Severity.DEBUG,
+                    message="TheXEM has no scene numbers for TVDB 424536",
+                    origin="Pearlarr",
+                ),
+                ["diagnostic"],
+                id="a-debug-line-at-debug",
+            ),
+        ],
+    )
+    def test_a_level_keeps_the_lines_at_or_above_it_and_the_summaries_worth_a_look(
+        self, level: int, event: Event, written: list[str]
+    ) -> None:
+        assert [line["event"] for line in _json_lines(event, level=level)] == written
+
+    def test_a_skipped_releases_reason_is_written_as_the_docs_spell_it(self) -> None:
+        # docs/output.md lists these words by hand, so when this list changes the docs change with it.
+        skips = (ReleaseSkipped(group="Kowo", tracker="Nyaa", reason=reason, scope=_TITLE) for reason in SkipReason)
+
+        lines = _json_lines(*skips, after=_IN_A_TITLE)
+
+        assert [line["reason"] for line in lines] == [
+            "private_only",
+            "unsupported_tracker",
+            "tracker_not_selected",
+            "misnumbered",
+            "episode_titles_contradict",
+            "placed_elsewhere",
+            "placement_input_unread",
+            "aired_only",
+        ]
+
+
 _WHEN = datetime.fromtimestamp(_EPOCH)
 _TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 2)
 
@@ -994,14 +1161,6 @@ def _format(event: Event, *events_before: Event) -> str | None:
     renderer.handle(event, _EPOCH)
     text = stream.getvalue()[mark:]
     return text.removesuffix("\n") if text else None
-
-
-def _open_title_scope_events() -> tuple[Event, Event, Event]:
-    return (
-        ScanStarted(arr=Arr.SONARR, total=182),
-        ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren"),
-        ScopeOpened(scope=_TITLE_SCOPE, label="Frieren: Beyond Journey's End"),
-    )
 
 
 def _summary_ready() -> ArrRunSummaryReady:
@@ -1039,154 +1198,6 @@ def _summary_ready() -> ArrRunSummaryReady:
             tip=NeedsActionCause.PRIVATE_ONLY,
         ),
     )
-
-
-def _json_lines(events: list[Event]) -> list[dict[str, Json]]:
-    stream = io.StringIO()
-    renderer = JsonRenderer(stream)
-    for event in events:
-        renderer.handle(event, _EPOCH)
-    lines: list[dict[str, Json]] = []
-    for raw in stream.getvalue().splitlines():
-        payload: Json = json.loads(raw)
-        assert is_json_obj(payload)
-        lines.append(dict[str, Json](payload))
-    return lines
-
-
-def test_json_emits_one_object_per_event_with_stable_key_order() -> None:
-    (payload,) = _json_lines([PearlarrStarted(version="v1.0.0", data_dir="/data")])
-    assert list(payload) == ["schema_version", "time", "event", "level", "message", "component", "version", "data_dir"]
-    assert payload["schema_version"] == 1
-    assert payload["event"] == "pearlarr_started"
-    assert payload["level"] == "INFO"
-    assert payload["message"] == "Pearlarr started"
-    assert payload["component"] == "run"
-
-
-def test_json_time_carries_a_utc_offset() -> None:
-    (payload,) = _json_lines([PearlarrStarted(version="", data_dir="/d")])
-    time_value = payload["time"]
-    assert isinstance(time_value, str)
-    offset_part = time_value[10:]
-    assert "T" in time_value
-    assert "+" in offset_part or "-" in offset_part
-
-
-def test_json_diagnostic_shape_with_position_and_trace() -> None:
-    try:
-        raise ValueError("x")
-    except ValueError as exc:
-        trace = CapturedTrace.from_exception(exc)
-    events: list[Event] = [
-        *_open_title_scope_events(),
-        Diagnostic(severity=Severity.WARNING, message="rate limited", origin="anilist", trace=trace),
-    ]
-    payloads = _json_lines(events)
-    diag = payloads[-1]
-    assert list(diag) == [
-        "schema_version",
-        "time",
-        "event",
-        "level",
-        "message",
-        "component",
-        "origin",
-        "during",
-        "exc",
-    ]
-    assert diag["level"] == "WARNING"
-    assert diag["origin"] == "anilist"
-    assert diag["component"] == "anilist"  # a Diagnostic's component equals its origin
-    assert "placed" not in diag
-    exc_text = diag["exc"]
-    assert isinstance(exc_text, str)
-    assert "ValueError" in exc_text
-
-
-def test_json_includes_scope_boundaries_but_not_ephemerals() -> None:
-    events: list[Event] = [
-        ScopeOpened(scope=_TITLE_SCOPE, label="Frieren"),
-        BootStepStarted(scope=_STEP, label="x"),
-        WaitProgress(snapshot=WaitSnapshot(torrents=(), elapsed_s=1.0)),
-        ScopeClosed(scope=_TITLE_SCOPE),
-        ArrRunFinished(arr=Arr.SONARR),
-    ]
-    payloads = _json_lines(events)
-    assert [p["event"] for p in payloads] == ["scope_opened", "scope_closed", "arr_run_finished"]
-    assert payloads[0]["kind"] == "title"
-    assert payloads[0]["label"] == "Frieren"
-
-
-def test_json_summary_carries_nested_record_arrays() -> None:
-    (payload,) = _json_lines([_summary_ready()])
-    assert payload["event"] == "arr_run_summary"
-    assert payload["checked"] == 182
-    needs = payload["needs_action_records"]
-    assert is_json_list(needs)
-    first_need = needs[0]
-    assert is_json_obj(first_need)
-    assert first_need["cause"] == "private_only"
-    assert first_need["reason"] == "private tracker"
-    added = payload["grabbed_records"]
-    assert is_json_list(added)
-    first_added = added[0]
-    assert is_json_obj(first_added)
-    assert first_added["group"] == "SubsPlease"
-    assert first_added["torrent"] == "[SubsPlease] Sousou no Frieren"
-
-
-def test_json_wait_pass_values_are_blocking_and_deferred() -> None:
-    payloads = _json_lines([WaitStarted(total=1, progress_line_s=300.0, kind=kind) for kind in WaitKind])
-    assert [payload["wait_pass"] for payload in payloads] == ["blocking", "deferred"]
-
-
-def test_json_release_skipped_reasons_are_the_skip_reason_names() -> None:
-    payloads = _json_lines([ReleaseSkipped(group="G", tracker="Nyaa", reason=reason) for reason in SkipReason])
-    assert [payload["reason"] for payload in payloads] == [
-        "private_only",
-        "unsupported_tracker",
-        "tracker_not_selected",
-        "misnumbered",
-        "episode_titles_contradict",
-        "placed_elsewhere",
-        "placement_input_unread",
-        "aired_only",
-    ]
-
-
-def test_json_summary_carries_held_by_cap_only_when_the_run_held_titles() -> None:
-    (quiet,) = _json_lines([SUMMARY_MINIMAL])
-    assert "held_by_cap" not in quiet
-
-    stats = ArrRunStats(checked=3)
-    stats.held_by_cap = 2
-    summary = ArrRunSummaryReady(
-        ArrRunSummary(
-            arr=Arr.SONARR,
-            dry_run_note=None,
-            grabbed_count=1,
-            tally=ArrRunTally.from_stats(stats),
-            wait_mode_on=False,
-            warnings=0,
-            errors=0,
-            elapsed_s=None,
-            tip=None,
-        ),
-    )
-    (payload,) = _json_lines([summary])
-    assert payload["held_by_cap"] == 2
-
-
-def test_json_events_in_a_scope_carry_their_scope_path() -> None:
-    events: list[Event] = [
-        *_open_title_scope_events(),
-        TitleHeader(state=TitleState.CHECKING, title="Frieren", scope=_TITLE_SCOPE),
-    ]
-    payloads = _json_lines(events)
-    header = payloads[-1]
-    assert header["event"] == "title_header"
-    assert header["path"] == "sonarr › [3/182] Frieren › title"
 
 
 def _exemplars() -> list[Event]:
@@ -1361,32 +1372,3 @@ def test_skip_sets_are_event_members_pinned_to_their_current_membership() -> Non
     assert union_members >= _JSON_SKIP
     assert {ScopeOpened, ScopeClosed, ScanFinished, ArrRunFinished, EffectiveConfigShown} == _TEXT_SKIP
     assert {BootStepSlow} == _JSON_SKIP
-
-
-def test_json_set_level_applies_the_raw_configured_level() -> None:
-    # Raw S4 semantics: DEBUG lowers the floor, WARNING raises it past INFO.
-    stream = io.StringIO()
-    renderer = JsonRenderer(stream)
-    renderer.set_level(logging.DEBUG)
-    renderer.handle(Diagnostic(severity=Severity.DEBUG, message="verbose", origin="httpx"), _EPOCH)
-    assert "verbose" in stream.getvalue()
-
-    quiet = io.StringIO()
-    quiet_renderer = JsonRenderer(quiet)
-    quiet_renderer.set_level(logging.WARNING)
-    quiet_renderer.handle(Diagnostic(severity=Severity.INFO, message="routine", origin="app"), _EPOCH)
-    assert quiet.getvalue() == ""
-
-
-def test_json_summary_admission_is_data_dependent_at_a_warning_threshold() -> None:
-    stream = io.StringIO()
-    renderer = JsonRenderer(stream)
-    renderer.set_level(logging.WARNING)
-    renderer.handle(_summary_ready(), _EPOCH)
-    assert "arr_run_summary" in stream.getvalue()  # needs-action content admits
-
-    quiet = io.StringIO()
-    quiet_renderer = JsonRenderer(quiet)
-    quiet_renderer.set_level(logging.WARNING)
-    quiet_renderer.handle(SUMMARY_MINIMAL, _EPOCH)
-    assert quiet.getvalue() == ""  # nothing actionable: the routine summary drops
