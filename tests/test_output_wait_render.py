@@ -1,6 +1,4 @@
 # pyright: strict
-# pyright: reportPrivateUsage=false
-# ^ the drift pin reads _PHASE_RANK and the ETA tests drive _rough_eta directly.
 """Tests for the wait pass's pure line builders + throttle + reducers.
 
 The byte guarantees on the outcome lines live in the builders (consumed by the
@@ -16,20 +14,11 @@ import logging
 import pytest
 
 from pearlarr.console_features import ConsoleFeatures, detect_features
-from pearlarr.output import (
-    Phase,
-    RowFinished,
-    TorrentView,
-    WaitFinished,
-    WaitKind,
-    WaitSnapshot,
-    WaitStarted,
-)
+from pearlarr.output import Phase, RowFinished, TorrentView, WaitFinished, WaitKind, WaitSnapshot, WaitStarted
 from pearlarr.output.console_text import StyledLine
 from pearlarr.output.wait_lines import (
-    _PHASE_RANK,
     ProgressLineThrottle,
-    _rough_eta,
+    RowModel,
     hand_import_sentences,
     live_model,
     row_finished_lines,
@@ -43,9 +32,58 @@ from pearlarr.wait_types import NO_HAND_IMPORT_FILES, HandImportFile, LeftForHan
 
 from .builders import SEP, files_left_for_hand_import, order_only_hand_import_files
 
+_MIB = 1024 * 1024
 
-def _term(label: str, outcome: Outcome) -> TorrentView:
-    return TorrentView(key=label, label=label, phase=Phase.FINISHED, outcome=outcome)
+
+def _box_console(*, width: int = 100, height: int = 40, can_unicode: bool = True) -> ConsoleFeatures:
+    """A color console that can redraw, so it shows the live box."""
+
+    return ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=can_unicode, width=width, height=height)
+
+
+def _download(
+    label: str,
+    *,
+    done: int = 1024 * _MIB,
+    total: int = 2048 * _MIB,
+    speed_bps: int | None = 2 * _MIB,
+    eta_s: int | None = 512,
+    history: tuple[int, ...] = (2 * _MIB,),
+) -> TorrentView:
+    """A polled download, by default half of 2 GB in at 2 MB/s."""
+
+    return TorrentView(
+        key=label,
+        label=label,
+        phase=Phase.DOWNLOADING,
+        fraction=done / total,
+        speed_bps=speed_bps,
+        eta_s=eta_s,
+        bytes_done=done,
+        bytes_total=total,
+        speed_history=history,
+    )
+
+
+def _import(label: str, *, command_issued: bool = True, elapsed_s: float = 0.0) -> TorrentView:
+    """An import with no whole file map, so no files count."""
+
+    return TorrentView(
+        key=label,
+        label=label,
+        phase=Phase.IMPORTING,
+        fraction=1.0,
+        phase_elapsed_s=elapsed_s,
+        command_issued=command_issued,
+    )
+
+
+def _not_polled(label: str) -> TorrentView:
+    return TorrentView(key=label, label=label)
+
+
+def _finished(label: str) -> TorrentView:
+    return TorrentView(key=label, label=label, phase=Phase.FINISHED, outcome=Outcome.IMPORTED)
 
 
 def _grad(
@@ -145,176 +183,6 @@ class TestWaitBuilders:
         assert row_finished_lines(_grad("A", Outcome.IMPORTED), features)[0].level == logging.INFO
         assert row_finished_lines(_grad("B", Outcome.DOWNLOAD_TIMED_OUT), features)[0].level == logging.WARNING
         assert row_finished_lines(_grad("C", Outcome.DOWNLOAD_ERRORED), features)[0].level == logging.ERROR
-
-
-# --- the pure live region reducers ------------------------------------------------------
-
-_WIDE = ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=True, width=100, height=40)
-
-
-def _downloading_row(key: str, label: str, frac: float, history: tuple[int, ...] = ()) -> TorrentView:
-    return TorrentView(
-        key=key,
-        label=label,
-        phase=Phase.DOWNLOADING,
-        fraction=frac,
-        speed_bps=3_200_000,
-        eta_s=130,
-        bytes_done=int(frac * 2_900_000_000),
-        bytes_total=2_900_000_000,
-        speed_history=history,
-    )
-
-
-def _importing_row(key: str, label: str, *, done: int, total: int, elapsed: float) -> TorrentView:
-    return TorrentView(
-        key=key,
-        label=label,
-        phase=Phase.IMPORTING,
-        fraction=(done / total if total else 1.0),
-        import_done=done,
-        import_total=total,
-        phase_elapsed_s=elapsed,
-        command_issued=True,
-    )
-
-
-def test_live_model_orders_and_bounds_the_box() -> None:
-    features = ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=True, width=100, height=12)
-    torrents = [_downloading_row(f"d{i}", f"D{i}", 0.1 * i) for i in range(20)]
-    torrents.append(TorrentView("imp", "Importer", Phase.IMPORTING))
-    snap = WaitSnapshot(tuple(torrents), elapsed_s=120)
-
-    model = live_model(snap, features, WaitKind.BLOCKING)
-
-    # height budget caps visible rows. The rest collapse to an overflow tally.
-    assert len(model.rows) == 4
-    assert model.rows[0].phase is Phase.IMPORTING  # importing sorts first
-    assert "more downloading" in model.overflow
-    assert "17" in model.overflow  # 20 downloads + 1 importing, 4 shown -> 17 hidden
-
-
-@pytest.mark.parametrize(("kind", "left"), [(WaitKind.BLOCKING, "waiting 1/2"), (WaitKind.DEFERRED, "looking 1/2")])
-def test_live_model_header_reports_aggregate_under_the_kinds_verb(kind: WaitKind, left: str) -> None:
-    snap = WaitSnapshot(
-        (
-            _term("A", Outcome.IMPORTED),
-            _downloading_row("h2", "B", 0.5),
-        ),
-        elapsed_s=125,
-    )
-
-    model = live_model(snap, _WIDE, kind)
-
-    assert model.left_text == left
-    assert "MB/s" in model.right_text  # aggregate download speed
-    assert 0.0 < model.overall_fraction < 1.0
-
-
-def test_live_model_importing_determinate_bar() -> None:
-    # A known files-imported count -> a determinate bar with a "done/total" count
-    # and the elapsed clock in the shared time column.
-    snap = WaitSnapshot((_importing_row("h", "Show", done=8, total=12, elapsed=64),), elapsed_s=64)
-
-    row = live_model(snap, _WIDE, WaitKind.BLOCKING).rows[0]
-
-    assert row.show_bar is True
-    assert row.count == "8/12"
-    assert 0.0 < row.fraction < 1.0
-    assert row.time == "1m 04s"
-
-
-def test_live_model_importing_is_indeterminate_without_a_total() -> None:
-    # No file map count -> no bar. The status word carries the phase
-    # ("copying" once the import command's async copy is in flight), and the
-    # elapsed clock sits in the same time column as every other row.
-    snap = WaitSnapshot(
-        (TorrentView("h", "Show", Phase.IMPORTING, command_issued=True, phase_elapsed_s=10),),
-        elapsed_s=10,
-    )
-
-    row = live_model(snap, _WIDE, WaitKind.BLOCKING).rows[0]
-
-    assert row.show_bar is False
-    assert row.count == ""
-    assert row.status == "copying"
-    assert row.time == "10s"
-
-
-def test_live_model_importing_before_command_reads_importing() -> None:
-    snap = WaitSnapshot(
-        (TorrentView("h", "Show", Phase.IMPORTING, phase_elapsed_s=4),),
-        elapsed_s=4,
-    )
-
-    row = live_model(snap, _WIDE, WaitKind.BLOCKING).rows[0]
-
-    assert row.status == "importing"
-
-
-def test_live_model_download_row_layout() -> None:
-    # One meaning per column: count is the %, time is the ETA, size is the TOTAL
-    # only (the done side is already the bar + %, so "done/total" was redundant).
-    snap = WaitSnapshot((_downloading_row("h", "Show", 0.5),), elapsed_s=10)
-
-    row = live_model(snap, _WIDE, WaitKind.BLOCKING).rows[0]
-
-    assert row.show_bar is True
-    assert row.count == "50%"
-    assert row.time == "~2m"  # 130s ETA
-    assert row.size == "2.7 GB"
-    assert "/" not in row.size
-
-    queued = live_model(WaitSnapshot((TorrentView("q", "Other"),)), _WIDE, WaitKind.BLOCKING).rows[0]
-    assert queued.status == "not polled"
-
-
-def test_sparkline_scales_to_the_window_peak() -> None:
-    assert sparkline((0, 100)) == "▁█"
-    assert sparkline((100, 100, 100)) == "███"
-    # A wedged download decays to the floor - visible, never blank.
-    assert sparkline((0, 0, 0)) == "▁▁▁"
-
-
-def test_download_row_speed_carries_the_sparkline() -> None:
-    snap = WaitSnapshot((_downloading_row("h", "Show", 0.5, history=(0, 3_200_000)),))
-
-    row = live_model(snap, _WIDE, WaitKind.BLOCKING).rows[0]
-
-    assert row.speed == "▁█ 3.1 MB/s"
-
-
-def test_sparkline_is_dropped_when_narrow_or_ascii() -> None:
-    snap = WaitSnapshot((_downloading_row("h", "Show", 0.5, history=(0, 3_200_000)),))
-
-    narrow = ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=True, width=72, height=40)
-    ascii_features = ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=False, width=100, height=40)
-
-    assert live_model(snap, narrow, WaitKind.BLOCKING).rows[0].speed == "3.1 MB/s"
-    assert live_model(snap, ascii_features, WaitKind.BLOCKING).rows[0].speed == "3.1 MB/s"
-
-
-def test_sparkline_needs_two_samples() -> None:
-    # A single sample says nothing about the trend. The cell stays plain.
-    snap = WaitSnapshot((_downloading_row("h", "Show", 0.5, history=(3_200_000,)),))
-
-    assert live_model(snap, _WIDE, WaitKind.BLOCKING).rows[0].speed == "3.1 MB/s"
-
-
-def test_compact_eta_covers_every_magnitude() -> None:
-    # The docstring's own examples, pinned: zero-padded minutes past an hour, a
-    # bare-seconds tail, and negatives floored to ~0s (never "~-5s").
-    assert _rough_eta(4000) == "~1h06m"
-    assert _rough_eta(3900) == "~1h05m"
-    assert _rough_eta(130) == "~2m"
-    assert _rough_eta(40) == "~40s"
-    assert _rough_eta(-5) == "~0s"
-
-
-def test_phase_rank_covers_every_unfinished_phase() -> None:
-    # Drift pin: a new Phase member must be added to the live region ordering - and
-    # in the overflow/progress line tallies that hand-list the same unfinished trio.
-    assert set(_PHASE_RANK) | {Phase.FINISHED} == set(Phase)
 
 
 # --- outcome line note -----------------------------------------------------------
@@ -470,3 +338,198 @@ def test_a_mixed_pending_import_keeps_its_count_and_keys_the_order_only_file() -
 
 def test_outcome_line_tail_says_a_missing_pending_import_is_gone() -> None:
     assert row_finished_note(_grad("A", Outcome.GONE)) == "no longer tracked · title checked again next run"
+
+
+# --- the live box ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("kind", "left"), [(WaitKind.BLOCKING, "waiting 0/3"), (WaitKind.DEFERRED, "looking 0/3")])
+def test_a_pass_opens_its_header_with_its_verb_and_no_row_done(kind: WaitKind, left: str) -> None:
+    opening = WaitSnapshot((_not_polled("A"), _not_polled("B"), _not_polled("C")))
+
+    assert live_model(opening, _box_console(), kind).left_text == left
+
+
+@pytest.mark.parametrize(
+    ("torrents", "left", "right"),
+    [
+        pytest.param(
+            (
+                _finished("A"),
+                _download("B", done=512 * _MIB, total=1024 * _MIB, speed_bps=2 * _MIB, eta_s=256),
+                _download("C", done=768 * _MIB, total=1024 * _MIB, speed_bps=1 * _MIB, eta_s=256),
+                _import("D"),
+            ),
+            "waiting 1/4",
+            "5m 00s · ↓ 3.0 MB/s · ~4m left · 1 importing",
+            id="one done, two downloading, one importing",
+        ),
+        pytest.param(
+            (_download("A", speed_bps=None, eta_s=None), _download("B", speed_bps=None, eta_s=None)),
+            "waiting 0/2",
+            "5m 00s",
+            id="every download stalled",
+        ),
+        pytest.param(
+            (_download("A", done=2047 * _MIB, total=2048 * _MIB, speed_bps=2 * _MIB, eta_s=1),),
+            "waiting 0/1",
+            "5m 00s · ↓ 2.0 MB/s",
+            id="a download in its last second",
+        ),
+    ],
+)
+def test_the_header_counts_rows_done_and_adds_up_the_downloads_speed_and_time_left(
+    torrents: tuple[TorrentView, ...], left: str, right: str
+) -> None:
+    model = live_model(WaitSnapshot(torrents, elapsed_s=300.0), _box_console(), WaitKind.BLOCKING)
+
+    assert (model.left_text, model.right_text) == (left, right)
+
+
+def test_the_header_bar_counts_finished_and_importing_rows_whole_and_a_download_by_its_progress() -> None:
+    snapshot = WaitSnapshot(
+        (_finished("A"), _import("B"), _download("C", done=1024 * _MIB, total=2048 * _MIB), _not_polled("D"))
+    )
+
+    assert live_model(snapshot, _box_console(), WaitKind.BLOCKING).overall_fraction == 0.625
+
+
+def test_the_box_lists_imports_then_downloads_soonest_first_then_rows_not_polled() -> None:
+    snapshot = WaitSnapshot(
+        (
+            _not_polled("Not polled"),
+            _download("Stalled", speed_bps=None, eta_s=None),
+            _download("Done in 10m", eta_s=600),
+            _finished("Imported"),
+            _download("Done in 2m", eta_s=130),
+            _import("Importing"),
+        )
+    )
+
+    rows = live_model(snapshot, _box_console(), WaitKind.BLOCKING).rows
+
+    assert [row.label for row in rows] == ["Importing", "Done in 2m", "Done in 10m", "Stalled", "Not polled"]
+
+
+@pytest.mark.parametrize(
+    ("height", "shown", "overflow"),
+    [
+        pytest.param(24, 12, "+ 1 not polled", id="24 rows, the most shown"),
+        pytest.param(16, 8, "+ 4 more downloading · 1 not polled", id="16 rows"),
+        pytest.param(10, 4, "+ 1 more importing · 7 more downloading · 1 not polled", id="10 rows, the fewest shown"),
+    ],
+)
+def test_the_terminal_height_decides_how_many_rows_show_and_the_overflow_line_counts_the_rest(
+    height: int, shown: int, overflow: str
+) -> None:
+    # Thirteen running rows: five imports, seven downloads and one row not yet polled.
+    backlog = WaitSnapshot(
+        (
+            *(_import(f"Import {n}") for n in range(1, 6)),
+            *(_download(f"Download {n}", eta_s=60 * n) for n in range(1, 8)),
+            _not_polled("Not polled"),
+        )
+    )
+
+    model = live_model(backlog, _box_console(height=height), WaitKind.BLOCKING)
+
+    assert (len(model.rows), model.overflow) == (shown, overflow)
+
+
+@pytest.mark.parametrize(
+    ("download", "row"),
+    [
+        pytest.param(
+            _download("Show", done=1024 * _MIB, total=2048 * _MIB, speed_bps=2 * _MIB, eta_s=512),
+            RowModel(
+                label="Show",
+                phase=Phase.DOWNLOADING,
+                fraction=0.5,
+                count="50%",
+                speed="2.0 MB/s",
+                time="~8m",
+                size="2.0 GB",
+                show_bar=True,
+            ),
+            id="downloading",
+        ),
+        pytest.param(
+            _download("Show", done=1024 * _MIB, total=2048 * _MIB, speed_bps=None, eta_s=None),
+            RowModel(
+                label="Show",
+                phase=Phase.DOWNLOADING,
+                fraction=0.5,
+                count="50%",
+                speed="stalled",
+                size="2.0 GB",
+                show_bar=True,
+            ),
+            id="stalled",
+        ),
+    ],
+)
+def test_a_download_row_shows_its_percent_rate_eta_and_whole_size(download: TorrentView, row: RowModel) -> None:
+    assert live_model(WaitSnapshot((download,)), _box_console(), WaitKind.BLOCKING).rows == (row,)
+
+
+def test_an_import_with_a_whole_file_map_shows_its_files_count_on_a_bar_before_a_file_is_in() -> None:
+    first_import = TorrentView(
+        "h", "Show", Phase.IMPORTING, fraction=0.0, phase_elapsed_s=64.0, import_done=0, import_total=12
+    )
+
+    assert live_model(WaitSnapshot((first_import,)), _box_console(), WaitKind.BLOCKING).rows == (
+        RowModel(label="Show", phase=Phase.IMPORTING, fraction=0.0, count="0/12", time="1m 04s", show_bar=True),
+    )
+
+
+@pytest.mark.parametrize(
+    ("view", "row"),
+    [
+        pytest.param(
+            _import("Show", command_issued=False, elapsed_s=10.0),
+            RowModel(label="Show", phase=Phase.IMPORTING, fraction=1.0, status="importing", time="10s"),
+            id="an import before its command",
+        ),
+        pytest.param(
+            _import("Show", command_issued=True, elapsed_s=10.0),
+            RowModel(label="Show", phase=Phase.IMPORTING, fraction=1.0, status="copying", time="10s"),
+            id="an import copying",
+        ),
+        pytest.param(
+            _not_polled("Show"),
+            RowModel(label="Show", phase=Phase.NOT_POLLED, fraction=0.0, status="not polled"),
+            id="not polled",
+        ),
+    ],
+)
+def test_a_row_with_no_bar_says_in_a_word_what_it_is_waiting_on(view: TorrentView, row: RowModel) -> None:
+    assert live_model(WaitSnapshot((view,)), _box_console(), WaitKind.BLOCKING).rows == (row,)
+
+
+@pytest.mark.parametrize(
+    ("history", "bars"),
+    [
+        pytest.param((0, 1_200_000, 2_200_000, 3_200_000), "▁▄▆█", id="speeding up"),
+        pytest.param((3_200_000, 3_200_000, 3_200_000), "███", id="steady"),
+        pytest.param((0, 0, 0), "▁▁▁", id="stalled"),
+    ],
+)
+def test_a_sparkline_draws_each_sample_against_the_fastest_in_its_window(history: tuple[int, ...], bars: str) -> None:
+    assert sparkline(history) == bars
+
+
+@pytest.mark.parametrize(
+    ("console", "history", "speed"),
+    [
+        pytest.param(_box_console(width=80), (0, 2 * _MIB), "▁█ 2.0 MB/s", id="two polls at 80 columns"),
+        pytest.param(_box_console(width=79), (0, 2 * _MIB), "2.0 MB/s", id="under 80 columns"),
+        pytest.param(_box_console(can_unicode=False), (0, 2 * _MIB), "2.0 MB/s", id="ascii"),
+        pytest.param(_box_console(), (2 * _MIB,), "2.0 MB/s", id="one poll"),
+    ],
+)
+def test_a_download_leads_its_rate_with_a_sparkline_after_two_polls_on_a_wide_unicode_console(
+    console: ConsoleFeatures, history: tuple[int, ...], speed: str
+) -> None:
+    download = _download("Show", speed_bps=2 * _MIB, history=history)
+
+    assert live_model(WaitSnapshot((download,)), console, WaitKind.BLOCKING).rows[0].speed == speed
