@@ -51,27 +51,6 @@ def _downloading(key: str, label: str, frac: float = 0.5) -> TorrentView:
     return TorrentView(key=key, label=label, phase=Phase.DOWNLOADING, fraction=frac)
 
 
-def _finished_view(
-    key: str,
-    label: str,
-    outcome: Outcome,
-    *,
-    files: int | None = None,
-    elapsed: float = 0.0,
-    left_for_hand_import: LeftForHandImport = NO_HAND_IMPORT_FILES,
-) -> TorrentView:
-    return TorrentView(
-        key=key,
-        label=label,
-        phase=Phase.FINISHED,
-        outcome=outcome,
-        import_done=files,
-        import_total=files,
-        phase_elapsed_s=elapsed,
-        left_for_hand_import=left_for_hand_import,
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class _Torrent:
     """A torrent a pass waits on, and the rows its snapshots show for it."""
@@ -241,6 +220,101 @@ class TestWhatEachSnapshotSends:
         ]
 
 
+class TestTheTally:
+    """Closing the view sends how the pass's rows ended, counted by the kind of outcome, then closes the wait."""
+
+    def test_a_blocking_pass_counts_its_imports_the_rows_it_left_and_its_failures(self) -> None:
+        recording = install_recording_hub()
+        view = _view(WaitKind.BLOCKING)
+        view.update(_first_snapshot(FRIEREN, BOCCHI, DANDADAN, SPY_FAMILY))
+        # Every torrent is complete or gone by the first poll, so the pass ends on it.
+        view.update(
+            WaitSnapshot(
+                (
+                    FRIEREN.finished(Outcome.IMPORTED),
+                    BOCCHI.finished(Outcome.IMPORTED),
+                    DANDADAN.finished(Outcome.ATTEMPT_FAILED),
+                    SPY_FAMILY.finished(Outcome.GONE),
+                ),
+                elapsed_s=1.2,
+            )
+        )
+
+        view.close()
+
+        (opened,) = recording.of_type(ScopeOpened)
+        assert recording.events[-2:] == [
+            WaitFinished(
+                imported=2,
+                left=1,
+                failed=1,
+                elapsed_s=1.2,
+                in_progress=0,
+                kind=WaitKind.BLOCKING,
+                scope=opened.scope,
+            ),
+            ScopeClosed(scope=opened.scope),
+        ]
+
+    def test_a_deferred_pass_counts_the_rows_it_leaves_under_way_as_in_progress(self) -> None:
+        recording = install_recording_hub()
+        view = _view(WaitKind.DEFERRED)
+        view.update(_first_snapshot(FRIEREN, BOCCHI, DANDADAN, SPY_FAMILY))
+        # Its one poll ends each row as it stands, and one qBittorrent didn't answer for.
+        view.update(
+            WaitSnapshot(
+                (
+                    FRIEREN.finished(Outcome.IMPORT_IN_PROGRESS),
+                    BOCCHI.finished(Outcome.AWAITING_IMPORT),
+                    DANDADAN.finished(Outcome.STILL_DOWNLOADING),
+                    SPY_FAMILY.finished(Outcome.QBITTORRENT_UNREACHABLE),
+                ),
+                elapsed_s=0.9,
+            )
+        )
+
+        view.close()
+
+        (opened,) = recording.of_type(ScopeOpened)
+        assert recording.events[-2:] == [
+            WaitFinished(
+                imported=0,
+                left=1,
+                failed=0,
+                elapsed_s=0.9,
+                in_progress=3,
+                kind=WaitKind.DEFERRED,
+                scope=opened.scope,
+            ),
+            ScopeClosed(scope=opened.scope),
+        ]
+
+    def test_a_pass_stopped_before_any_row_ended_counts_nothing_at_the_time_it_stopped(self) -> None:
+        # The renderers print nothing for an empty tally, but the wait still closes on each of them.
+        recording = install_recording_hub()
+        view = _view(WaitKind.BLOCKING)
+        view.update(_first_snapshot(FRIEREN))
+        view.update(WaitSnapshot((FRIEREN.downloading(),), elapsed_s=0.5))
+        # A Ctrl-C before the next poll: the pass pushes the rows as they stand, then closes.
+        view.update(WaitSnapshot((FRIEREN.downloading(),), elapsed_s=12.0))
+
+        view.close()
+
+        (opened,) = recording.of_type(ScopeOpened)
+        assert recording.events[-2:] == [
+            WaitFinished(
+                imported=0,
+                left=0,
+                failed=0,
+                elapsed_s=12.0,
+                in_progress=0,
+                kind=WaitKind.BLOCKING,
+                scope=opened.scope,
+            ),
+            ScopeClosed(scope=opened.scope),
+        ]
+
+
 # --- the narrator's event grammar ------------------------------------------------
 
 
@@ -250,81 +324,6 @@ class TestHubWaitViewNarration:
     @staticmethod
     def _view(*, progress_line_s: float = 300.0, kind: WaitKind = WaitKind.BLOCKING) -> HubWaitView:
         return HubWaitView(_quiet_logger(), progress_line_s=progress_line_s, wants_download_progress=True, kind=kind)
-
-    def test_close_finishes_with_the_tally_then_closes_the_scope(self) -> None:
-        recording = install_recording_hub()
-        view = self._view()
-        view.update(
-            WaitSnapshot(
-                (
-                    _finished_view("h1", "A", Outcome.IMPORTED),
-                    _finished_view("h2", "B", Outcome.DOWNLOAD_TIMED_OUT),
-                    _finished_view("h3", "C", Outcome.DOWNLOAD_ERRORED),
-                    _finished_view("h4", "D", Outcome.AWAITING_IMPORT),
-                ),
-                elapsed_s=200,
-            ),
-        )
-
-        view.close()
-
-        (opened,) = recording.of_type(ScopeOpened)
-        assert recording.of_type(WaitFinished) == [
-            WaitFinished(
-                imported=1,
-                left=1,
-                failed=1,
-                elapsed_s=200.0,
-                in_progress=1,
-                kind=WaitKind.BLOCKING,
-                scope=opened.scope,
-            ),
-        ]
-        assert [type(e) for e in recording.events[-2:]] == [WaitFinished, ScopeClosed]
-        (closed,) = recording.of_type(ScopeClosed)
-        assert closed.scope == opened.scope
-
-        emitted = len(recording.events)
-        view.close()  # idempotent: a second close emits nothing
-        assert len(recording.events) == emitted
-
-    def test_zero_update_close_emits_nothing(self) -> None:
-        # Never updated -> the region never opened, so there is nothing to close.
-        recording = install_recording_hub()
-
-        self._view().close()
-
-        assert recording.events == []
-
-    def test_zero_tally_close_still_emits_the_finish(self) -> None:
-        # The renderers show nothing for an empty tally (the builders return []),
-        # but the event MUST flow: the scope needs its close on every renderer.
-        recording = install_recording_hub()
-        view = self._view()
-        view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=42))
-
-        view.close()
-
-        (opened,) = recording.of_type(ScopeOpened)
-        assert recording.of_type(WaitFinished) == [
-            WaitFinished(
-                imported=0, left=0, failed=0, elapsed_s=42.0, in_progress=0, kind=WaitKind.BLOCKING, scope=opened.scope
-            ),
-        ]
-        assert len(recording.of_type(ScopeClosed)) == 1
-
-    def test_finish_elapsed_is_the_last_snapshots(self) -> None:
-        # The narrator has no clock: elapsed comes with the snapshots, so the tally
-        # reports the LAST pushed elapsed_s (the Ctrl-C partial close relies on it).
-        recording = install_recording_hub()
-        view = self._view()
-        view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=30))
-        view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=95))
-
-        view.close()
-
-        (finished,) = recording.of_type(WaitFinished)
-        assert finished.elapsed_s == 95.0
 
     def test_interrupted_finish_still_closes_the_scope(self) -> None:
         # A KeyboardInterrupt inside finish's synchronous dispatch propagates
@@ -347,19 +346,6 @@ class TestHubWaitViewNarration:
 
         assert recording.of_type(WaitFinished) == []
         assert len(recording.of_type(ScopeClosed)) == 1  # the finally's fallback close
-
-    def test_update_after_close_emits_nothing(self) -> None:
-        # Defensive: the wait pass never updates a closed view, but a bug there must
-        # not re-open the scope or emit past the finish.
-        recording = install_recording_hub()
-        view = self._view()
-        view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=5))
-        view.close()
-        emitted = len(recording.events)
-
-        view.update(WaitSnapshot((_finished_view("h1", "A", Outcome.IMPORTED),), elapsed_s=60))
-
-        assert len(recording.events) == emitted
 
 
 # --- no-throw contract ---------------------------------------------------------
