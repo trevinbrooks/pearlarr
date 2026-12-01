@@ -1,6 +1,4 @@
-# pyright: strict, reportPrivateUsage=false
-# reportPrivateUsage is off for the skip-set pins alone: _TEXT_SKIP/_JSON_SKIP are
-# deliberately private tables, imported to pin their exact membership.
+# pyright: strict
 """Tests for the lines and JSON objects the renderers write for each output event, and the log file they go to.
 
 A text line reads `time LEVEL [where] message key=value ...`. The console without a live display and the log file
@@ -13,7 +11,7 @@ import json
 import logging
 import os
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, get_args, override
@@ -83,10 +81,9 @@ from pearlarr.output import (
     WaitProgress,
     WaitSnapshot,
     WaitStarted,
-    line_renderers,
 )
 from pearlarr.output.events import TitleState
-from pearlarr.output.line_renderers import _JSON_SKIP, _TEXT_SKIP
+from pearlarr.output.line_renderers import render_envelope_line
 from pearlarr.output.trace import CapturedTrace
 from pearlarr.releases import AnotherTitlesCounts, SkipReason
 from pearlarr.wait_types import Outcome, OutcomeKind
@@ -100,10 +97,10 @@ _TS = datetime.fromtimestamp(_EPOCH).strftime("%Y-%m-%d %H:%M:%S")
 _TIME = datetime.fromtimestamp(_EPOCH).astimezone().isoformat(timespec="seconds")
 
 _BOOT = ScopeId(ScopeKind.BOOT, 1)
-_STEP = ScopeId(ScopeKind.BOOT_STEP, 1)
+_STEP = ScopeId(ScopeKind.BOOT_STEP, 2)
 _TITLE = ScopeId(ScopeKind.TITLE, 3)
 _DEFERRED_WAIT = ScopeId(ScopeKind.WAIT, 4)
-_WAIT = ScopeId(ScopeKind.WAIT, 3)
+_WAIT = ScopeId(ScopeKind.WAIT, 5)
 
 _IN_A_BOOT_STEP: Final[tuple[Event, ...]] = (
     ScopeOpened(scope=_BOOT, label="boot"),
@@ -1137,238 +1134,183 @@ class TestTheJsonStream:
         ]
 
 
-_WHEN = datetime.fromtimestamp(_EPOCH)
-_TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 2)
-
-
-def _format(event: Event, *events_before: Event) -> str | None:
-    """The REAL plain renderer's rendering of one event (None = wrote nothing).
-
-    Goldens pin the shipping `PlainRenderer` path - not a parallel formatter -
-    so an assembly change in `_GrammarRenderer._render` moves these bytes. Context
-    events render and advance the open scopes first (their output is discarded via the stream mark).
-    The DEBUG threshold admits every line, matching the old unthresholded
-    `format_line`. The trailing newline is the renderer's write framing, not part
-    of the line.
-    """
-
-    stream = io.StringIO()
-    renderer = PlainRenderer(stream)
-    renderer.set_level(logging.DEBUG)
-    for before in events_before:
-        renderer.handle(before, _EPOCH)
-    mark = len(stream.getvalue())
-    renderer.handle(event, _EPOCH)
-    text = stream.getvalue()[mark:]
-    return text.removesuffix("\n") if text else None
-
-
-def _summary_ready() -> ArrRunSummaryReady:
-    stats = ArrRunStats(checked=182, up_to_date=161, unchanged=14)
-    stats.downloading = 1
-    stats.grabbed.append(
-        GrabbedRow(
-            title="Frieren: Beyond Journey's End",
-            coverage="S01 E01-E28",
-            url="https://releases.moe/154587",
-            name="[SubsPlease] Sousou no Frieren",
-            group="SubsPlease",
-        ),
-    )
-    stats.needs_action.append(
-        NeedsActionRow(
-            title="Monogatari",
-            coverage=None,
-            group="Okay-Subs",
-            url="https://releases.moe/98765",
-            reason="private tracker",
-            cause=NeedsActionCause.PRIVATE_ONLY,
-        ),
-    )
-    return ArrRunSummaryReady(
-        ArrRunSummary(
-            arr=Arr.SONARR,
-            dry_run_note=None,
-            grabbed_count=1,
-            tally=ArrRunTally.from_stats(stats),
-            wait_mode_on=True,
-            warnings=2,
-            errors=0,
-            elapsed_s=401.0,
-            tip=NeedsActionCause.PRIVATE_ONLY,
-        ),
-    )
-
-
-def _exemplars() -> list[Event]:
-    """One exemplar of EVERY union member (pinned against the union itself below)."""
-
-    try:
-        raise ValueError("x")
-    except ValueError as exc:
-        trace = CapturedTrace.from_exception(exc)
-    return [
-        PearlarrStarted(version="v1.0.0", data_dir="/d"),
-        ScheduledRunStarted(number=1),
-        NextRunScheduled(at=_WHEN.astimezone()),
-        ScopeOpened(scope=_TITLE_SCOPE, label="T"),
-        ScopeClosed(scope=_TITLE_SCOPE),
-        BootStepStarted(scope=_STEP, label="Reading config"),
-        BootStepProgressed(scope=_STEP, fraction=0.5),
-        BootStepSlow(scope=_STEP, label="Reading config"),
+# Each event as a run sends it: the events before it in the tuple put it in its place.
+_REPLAYED_AS_WRITTEN: Final[dict[str, tuple[Event, ...]]] = {
+    "pearlarr-started": (PearlarrStarted(version="v1.4.2", data_dir="/config"),),
+    "scheduled-run-started": (ScheduledRunStarted(number=2),),
+    "next-run-scheduled": (NextRunScheduled(at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone(timedelta(hours=-5)))),),
+    "boot-step-finished": (
+        *_IN_A_BOOT_STEP,
         BootStepFinished(
             scope=_STEP,
-            label="Reading config",
+            label="Fetching SeaDex entries",
             outcome=OutcomeKind.IMPORTED,
-            detail=None,
-            elapsed_s=0.1,
+            detail="182 entries",
+            elapsed_s=1.84,
         ),
-        BootReady(elapsed_s=7.0),
-        ScanStarted(arr=Arr.SONARR, total=1),
-        ItemStarted(arr=Arr.SONARR, index=1, total=1, title="T"),
-        TitleHeader(state=TitleState.CHECKING, title="T"),
-        TitleDetail(label="status", value=StyledValue("no suitable releases")),
-        TitleRow(state=TitleState.IGNORED, label="AniList #1"),
-        ReleaseSkipped(group="G", tracker="AB", reason=SkipReason.PRIVATE_ONLY),
-        GrabFailed(group="G", url="u", error="e"),
-        GrabAction(status=GrabStatus.GRABBING, groups=(), grabbed=(), in_qbit=()),
-        CapReached(cap=25),
-        ScanFinished(arr=Arr.SONARR),
-        _summary_ready(),
-        WaitStarted(total=1, progress_line_s=300.0, kind=WaitKind.BLOCKING),
-        WaitProgress(snapshot=WaitSnapshot(torrents=(), elapsed_s=1.0)),
-        RowFinished(label="T", outcome=Outcome.IMPORTED, files=1, waited_s=1.0),
-        WaitFinished(imported=1, left=0, failed=0, elapsed_s=1.0, in_progress=0, kind=WaitKind.BLOCKING),
-        ArrRunFinished(arr=Arr.SONARR),
-        Diagnostic(severity=Severity.INFO, message="m", origin="app", trace=trace),
+    ),
+    "boot-ready": (BootReady(elapsed_s=4.2),),
+    "scan-started": (ScanStarted(arr=Arr.SONARR, total=182),),
+    "item-started": (ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren"),),
+    "title-header": (
+        *_IN_A_TITLE,
+        TitleHeader(state=TitleState.CHECKING, title="Frieren: Beyond Journey's End", scope=_TITLE),
+    ),
+    "title-detail": (
+        *_IN_A_TITLE,
+        TitleDetail(label="status", value=StyledValue("no suitable releases on SeaDex"), scope=_TITLE),
+    ),
+    # A title row is sent once its title has closed, so it carries no scope.
+    "title-row": (TitleRow(state=TitleState.NO_ENTRY, label="Frieren: Beyond Journey's End"),),
+    "release-skipped": (
+        *_IN_A_TITLE,
+        ReleaseSkipped(group="Okay-Subs", tracker="AnimeBytes", reason=SkipReason.PRIVATE_ONLY, scope=_TITLE),
+    ),
+    "grab-failed": (
+        *_IN_A_TITLE,
+        GrabFailed(group="SubsPlease", url="https://nyaa.si/view/1693872", error="Connection refused", scope=_TITLE),
+    ),
+    "grab-action": (
+        *_IN_A_TITLE,
+        GrabAction(
+            status=GrabStatus.GRABBING,
+            groups=(GroupLabel("SubsPlease"),),
+            grabbed=(ReleaseLabel("[SubsPlease] Sousou no Frieren (01-28) (1080p)", "SubsPlease"),),
+            in_qbit=(),
+            scope=_TITLE,
+        ),
+    ),
+    "cap-reached": (CapReached(cap=25),),
+    "wait-started": _IN_A_WAIT_PASS,
+    "row-finished": (
+        *_IN_A_WAIT_PASS,
+        RowFinished(
+            label="[SubsPlease] Sousou no Frieren - 28 (1080p)",
+            outcome=Outcome.IMPORTED,
+            files=1,
+            waited_s=95.0,
+            scope=_WAIT,
+        ),
+    ),
+    "wait-finished": (
+        *_IN_A_WAIT_PASS,
+        WaitFinished(imported=1, left=1, failed=0, elapsed_s=640.0, in_progress=1, kind=WaitKind.BLOCKING, scope=_WAIT),
+    ),
+    "diagnostic": (
+        *_IN_A_WAIT_PASS,
+        Diagnostic(
+            severity=Severity.ERROR,
+            message="Auto import failed for [Kowo] Dungeon Meshi (01-24) - leaving it for a later run",
+            origin="Pearlarr",
+            trace=_trace_of(RuntimeError("Sonarr closed the connection")),
+        ),
+    ),
+    "paths-shown": (
         PathsShown(
-            data_dir="/d", config="/d/config.yml", cache="/d/cache.db", mappings_db="/d/mappings.db", log_dir="/d/logs"
+            data_dir="/config",
+            config="/config/config.yml",
+            cache="/config/cache.db",
+            mappings_db="/config/mappings.db",
+            log_dir="/config/logs",
         ),
-        StarterConfigWritten(path="/d/config.yml"),
+    ),
+    "starter-config-written": (StarterConfigWritten(path="/config/config.yml"),),
+    "config-validated": (
         ConfigValidated(
-            path="/d/config.yml",
-            migration_notes=("folded X",),
+            path="/config/config.yml",
+            migration_notes=("imports.wait_mode hybrid was removed - rewritten to blocking (the same behavior)",),
             sonarr_missing_keys=(),
             radarr_missing_keys=("radarr.api_key",),
             qbit_configured=False,
         ),
-        ConfigUpToDate(path="/d/config.yml"),
-        ConfigMigrated(path="/d/config.yml", backup_path="/d/config.yml.bak", notes=("folded X",)),
-        EffectiveConfigShown(path="/d/config.yml", config={"sonarr": {"url": "http://s", "api_key": "REDACTED"}}),
-        CacheBackedUp(backup_path="/d/cache.backup.db"),
-        CacheRestored(backup_path="/d/cache.backup.db"),
-        CacheRemoved(path="/d/cache.db"),
-        CacheStatsReported(
-            entries=1,
-            anilist_meta=1,
-            sonarr_parse=1,
-            pending_imports=0,
-            guard_facts=0,
-            tvdb_orders=0,
-            scene_mappings=0,
-            size_bytes=4096,
+    ),
+    "config-up-to-date": (ConfigUpToDate(path="/config/config.yml"),),
+    "config-migrated": (
+        ConfigMigrated(
+            path="/config/config.yml",
+            backup_path="/config/config.yml.bak",
+            notes=("imports.wait_mode hybrid was removed - rewritten to blocking (the same behavior)",),
         ),
-        CacheIntegrityReported(result="ok"),
-    ]
-
-
-_JSON_ENVELOPE_KEYS = frozenset(
-    {
-        "schema_version",
-        "time",
-        "event",
-        "level",
-        "message",
-        "component",
-        "origin",
-        "path",
-        "exc",
-        "needs_action_records",
-        "grabbed_records",
-    }
-)
-
-
-def test_no_fact_field_key_can_collide_with_the_json_envelope() -> None:
-    """A `Field` key that collides with an envelope member would silently clobber it in every JSON line.
-
-    `JsonRenderer` writes fact fields straight into the envelope dict, and every
-    `Field` key in `line_renderers.py` is a string literal, so this AST canary pins the
-    disjointness for current and future field vocabulary.
-    """
-
-    import ast
-    import inspect
-
-    tree = ast.parse(inspect.getsource(line_renderers))
-    offenders: list[str] = []
-    keys: list[str] = []
-    for node in ast.walk(tree):
-        match node:
-            case ast.Call(func=ast.Name(id="Field"), args=[first, *_]):
-                # Literal keys check directly. A plain Name is a loop variable fed
-                # by in-file tuple literals (collected below). Anything fancier is
-                # flagged - the canary must never go silently blind.
-                match first:
-                    case ast.Constant(value=str(key)):
-                        keys.append(key)
-                    case ast.Name():
-                        pass
-                    case _:
-                        offenders.append(f"unrecognized Field key expression at line {node.lineno}")
-            case ast.Tuple(elts=[ast.Constant(value=str(key)), _]):
-                # ("downloading", tally.downloading)-style pairs feeding the Field loops.
-                keys.append(key)
-            case _:
-                pass
-    assert keys, "the canary went blind: no Field keys found"
-    collisions = sorted(set(keys) & _JSON_ENVELOPE_KEYS)
-    assert not offenders, "; ".join(offenders)
-    assert not collisions, f"json envelope collisions: {collisions}"
-
-
-# Events with no text-line form: pure boundaries + per-event-fact-less ephemera
-# (WaitProgress's text form is the grammar renderers' throttled progress line, tested above),
-# plus the effective-config document (its config object has no logfmt line form).
-_TEXT_SILENT = {
-    ScopeOpened,
-    ScopeClosed,
-    BootStepStarted,
-    BootStepProgressed,
-    WaitProgress,
-    ScanFinished,
-    ArrRunFinished,
-    EffectiveConfigShown,
+    ),
+    "cache-backed-up": (CacheBackedUp(backup_path="/config/cache.backup.db"),),
+    "cache-restored": (CacheRestored(backup_path="/config/cache.backup.db"),),
+    "cache-removed": (CacheRemoved(path="/config/cache.db"),),
+    "cache-stats-reported": (
+        CacheStatsReported(
+            entries=182,
+            anilist_meta=240,
+            sonarr_parse=1311,
+            pending_imports=2,
+            guard_facts=36,
+            tvdb_orders=4,
+            scene_mappings=9,
+            size_bytes=4_718_592,
+        ),
+    ),
+    "cache-integrity-reported": (CacheIntegrityReported(result="ok"),),
 }
-# Events the json stream drops: ephemera (json keeps the boundaries).
-_JSON_SILENT = {BootStepStarted, BootStepProgressed, BootStepSlow, WaitProgress}
 
 
-def test_every_event_type_has_a_decided_form_on_both_renderers() -> None:
-    exemplars = _exemplars()
-    members: set[object] = set(get_args(Event.__value__))
-    assert {type(event) for event in exemplars} == members  # the sweep can't rot
+@dataclass(frozen=True, kw_only=True)
+class _Forms:
+    """Whether an event writes a text line and whether it writes a JSON object."""
 
-    for event in exemplars:
-        text = _format(event)
-        assert (text is None) == (type(event) in _TEXT_SILENT), type(event).__name__
-
-        stream = io.StringIO()
-        JsonRenderer(stream).handle(event, _EPOCH)
-        assert (stream.getvalue() == "") == (type(event) in _JSON_SILENT), type(event).__name__
+    text: bool
+    json: bool
 
 
-def test_skip_sets_are_event_members_pinned_to_their_current_membership() -> None:
-    """The source skip sets are hand-maintained subsets of the Event union.
+_TEXT_ONLY = _Forms(text=True, json=False)
+_JSON_ONLY = _Forms(text=False, json=True)
+_NEITHER = _Forms(text=False, json=False)
 
-    (a) A renamed/removed event breaks the subset check loudly (import still
-    succeeds, but get_args no longer holds it). (b) The exact membership is
-    pinned, so adding or dropping a skip is a conscious, reviewed change - not
-    a silent behavior shift.
-    """
+# Events left out of one form or both, each after the events a run sends before it.
+_LEFT_OUT_OF_A_FORM: Final[dict[str, tuple[tuple[Event, ...], _Forms]]] = {
+    "boot-step-slow": ((*_IN_A_BOOT_STEP, BootStepSlow(scope=_STEP, label="Fetching SeaDex entries")), _TEXT_ONLY),
+    "wait-progress": ((*_IN_A_WAIT_PASS, _pass_start(), _snapshot(300.0)), _TEXT_ONLY),
+    "scope-opened": (_IN_A_TITLE, _JSON_ONLY),
+    "scope-closed": ((*_IN_A_TITLE, ScopeClosed(scope=_TITLE)), _JSON_ONLY),
+    "scan-finished": (_SONARR_SCAN_DONE, _JSON_ONLY),
+    "arr-run-finished": ((*_SONARR_SCAN_DONE, ArrRunFinished(arr=Arr.SONARR)), _JSON_ONLY),
+    "effective-config-shown": (
+        (
+            EffectiveConfigShown(
+                path="/config/config.yml", config={"sonarr": {"url": "http://sonarr:8989", "api_key": "REDACTED"}}
+            ),
+        ),
+        _JSON_ONLY,
+    ),
+    "boot-step-started": (_IN_A_BOOT_STEP, _NEITHER),
+    "boot-step-progressed": (
+        (*_IN_A_BOOT_STEP, BootStepProgressed(scope=_STEP, fraction=0.5, detail="91/182")),
+        _NEITHER,
+    ),
+}
 
-    union_members: set[object] = set(get_args(Event.__value__))
-    assert union_members >= _TEXT_SKIP
-    assert union_members >= _JSON_SKIP
-    assert {ScopeOpened, ScopeClosed, ScanFinished, ArrRunFinished, EffectiveConfigShown} == _TEXT_SKIP
-    assert {BootStepSlow} == _JSON_SKIP
+
+class TestEveryEventHasAForm:
+    """Every event is written as a text line and a JSON object, or left out of one on purpose."""
+
+    @pytest.mark.parametrize("events", list(_REPLAYED_AS_WRITTEN.values()), ids=list(_REPLAYED_AS_WRITTEN))
+    def test_a_json_line_replays_as_the_line_the_console_writes(self, events: tuple[Event, ...]) -> None:
+        *before, event = events
+
+        (line,) = _json_lines(event, after=before)
+
+        assert f"{render_envelope_line(line)}\n" == _written(event, after=before)
+
+    @pytest.mark.parametrize(("events", "forms"), list(_LEFT_OUT_OF_A_FORM.values()), ids=list(_LEFT_OUT_OF_A_FORM))
+    def test_an_event_is_left_out_of_a_form_on_purpose(self, events: tuple[Event, ...], forms: _Forms) -> None:
+        *before, event = events
+
+        written = _Forms(text=_written(event, after=before) != "", json=_json_lines(event, after=before) != [])
+
+        assert written == forms
+
+    def test_every_kind_of_event_is_in_one_of_the_tables(self) -> None:
+        # The summary writes both forms and has its own tests above: its JSON line carries its records.
+        kinds = {type(events[-1]) for events in _REPLAYED_AS_WRITTEN.values()}
+        kinds |= {type(events[-1]) for events, _ in _LEFT_OUT_OF_A_FORM.values()}
+        kinds.add(ArrRunSummaryReady)
+        members: set[object] = set(get_args(Event.__value__))
+
+        assert kinds == members
