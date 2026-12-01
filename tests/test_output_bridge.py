@@ -1,17 +1,11 @@
 # pyright: strict
-"""Tests for the logging bridge (`output.bridge`) + the real-renderer wiring.
+"""The logging bridge: lines written through Python's `logging` reaching the output hub.
 
-Pin the adoption table (WARNING+ visible. Sub-WARNING below the configured
-level never constructed, either party. First-party at-level sub-WARNING
-visible on every renderer - the rich handler stands down while a bridge is
-installed. Third-party at-level sub-WARNING file_only unless
-configured DEBUG), the root-logger gate `setup_logger` opens for the bridge,
-construct-never-mutate (caplog safety), warnings capture,
-idempotent install surviving `setup_logger` rebuilds, the per-thread
-reentrancy downgrade, and the full stack over the REAL renderers: one console
-render + one structured file line per record. The motivating scenario - a
-plain WARNING fired between boot steps - is pinned end-to-end through the real
-boot flow, bridge, hub and renderer.
+A run's own output goes to the hub as events. Lines written through `logging` instead (a library's lines, Python
+warnings, our own debug lines) are handed to the hub by one handler, the bridge, so they land on the same console and
+in the same log file. These tests log lines the way a run does. They check which lines the hub gets and whether each
+shows or goes to the log file only, what a line carries, a line logged while the hub is busy, whose line it is, what
+the real console and log file end up with, and the bridge installed twice.
 """
 
 import logging
