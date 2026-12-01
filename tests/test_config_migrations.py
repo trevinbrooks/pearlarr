@@ -136,8 +136,8 @@ class TestMigrateMapping:
     A step that finds nothing of its own says nothing, except step 3: its note goes to every file before version 3.
     """
 
-    # Step 3 changes nothing, but whether its change matters depends on qBittorrent's categories, which a file can't
-    # show. A wait_mode of off is the user's own and stays.
+    # Step 3 rewrites nothing and notes every file it sees: whether its change matters depends on each arr's
+    # download client and the environment, which a file can't show. A wait_mode of off is the user's own and stays.
     @pytest.mark.parametrize(
         ("version", "notes"),
         [
