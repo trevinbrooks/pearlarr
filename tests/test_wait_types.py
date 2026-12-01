@@ -1,5 +1,9 @@
 # pyright: strict
-"""Direct tests of the wait types: pending import states, the attempt result, poll classification, download progress."""
+"""What the wait pass reads off a poll.
+
+A pending import's state, whether another TVDB order explains the files left for a hand import, and the download bar a
+qBittorrent row gives.
+"""
 
 from types import SimpleNamespace
 
