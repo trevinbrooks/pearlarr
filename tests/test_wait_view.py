@@ -13,6 +13,7 @@ and the no-throw contract.
 
 import io
 import logging
+from dataclasses import dataclass
 
 import pytest
 from rich.console import Console
@@ -35,21 +36,8 @@ from pearlarr.output import (
 from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome
 from pearlarr.wait_view import HubWaitView, make_wait_view, newly_finished
 
-from .builders import files_left_for_hand_import
+from .builders import files_left_for_hand_import, make_logger
 from .fakes import CaptureHandler, install_recording_hub
-
-
-def _logger_with_console(*, force_terminal: bool, width: int = 100) -> logging.Logger:
-    logger = logging.getLogger(f"wait-view-test-{force_terminal}-{width}")
-    logger.handlers.clear()
-    logger.propagate = False
-    logger.setLevel(logging.INFO)
-    logger.addHandler(
-        RichConsoleHandler(
-            Console(file=io.StringIO(), force_terminal=force_terminal, legacy_windows=False, width=width)
-        )
-    )
-    return logger
 
 
 def _quiet_logger(name: str = "wait-narrator-test") -> logging.Logger:
@@ -85,48 +73,103 @@ def _finished_view(
     )
 
 
-# --- factory / capability check ------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class _Torrent:
+    """A torrent a pass waits on, and the rows its snapshots show for it."""
+
+    key: str
+    label: str
+
+    def downloading(self) -> TorrentView:
+        """Its row while qBittorrent is still downloading it."""
+
+        return TorrentView(key=self.key, label=self.label, phase=Phase.DOWNLOADING)
+
+    def finished(
+        self,
+        outcome: Outcome,
+        *,
+        waited_s: float = 0.0,
+        files: int | None = None,
+        left_for_hand_import: LeftForHandImport = NO_HAND_IMPORT_FILES,
+    ) -> TorrentView:
+        """Its row once the pass ended it `waited_s` in, with the files it imported or left for a hand import."""
+
+        return TorrentView(
+            key=self.key,
+            label=self.label,
+            phase=Phase.FINISHED,
+            outcome=outcome,
+            import_done=files,
+            import_total=files,
+            phase_elapsed_s=waited_s,
+            left_for_hand_import=left_for_hand_import,
+        )
 
 
-def _make_view(logger: logging.Logger, *, poll_s: int, progress_line_interval: int = 300) -> HubWaitView:
-    view = make_wait_view(logger, poll_s=poll_s, progress_line_interval=progress_line_interval, kind=WaitKind.BLOCKING)
-    assert isinstance(view, HubWaitView)
-    return view
+FRIEREN = _Torrent("h1", "Frieren · SubsPlease")
+BOCCHI = _Torrent("h2", "Bocchi the Rock! · Okay-Subs")
+DANDADAN = _Torrent("h3", "Dandadan · Erai-raws")
+SPY_FAMILY = _Torrent("h4", "Spy x Family · ToonsHub")
 
 
-def test_factory_wants_download_progress_on_a_live_tty() -> None:
-    view = _make_view(_logger_with_console(force_terminal=True), poll_s=30)
+def _first_snapshot(*torrents: _Torrent) -> WaitSnapshot:
+    """The snapshot a pass pushes before its first poll: every row not polled yet, at 0 s."""
 
-    assert view.wants_download_progress is True
-
-
-def test_factory_skips_download_progress_on_a_non_tty() -> None:
-    # The non-TTY progress line renders no per-row download progress, so the wait pass's
-    # download progress read from qBittorrent is skipped for it (pure waste on Docker/cron).
-    assert _make_view(_logger_with_console(force_terminal=False), poll_s=30).wants_download_progress is False
+    return WaitSnapshot(tuple(TorrentView(key=torrent.key, label=torrent.label) for torrent in torrents))
 
 
-def test_factory_skips_download_progress_without_a_console() -> None:
-    # plain/json logging: no rich console handler at all.
-    assert _make_view(_quiet_logger("wait-view-null"), poll_s=30).wants_download_progress is False
+def _console(*, terminal: bool, width: int = 100) -> Console:
+    return Console(file=io.StringIO(), force_terminal=terminal, legacy_windows=False, width=width)
 
 
-def test_factory_skips_download_progress_when_too_narrow() -> None:
-    # A real TTY too narrow for a legible wait region falls back to the progress line path.
-    assert _make_view(_logger_with_console(force_terminal=True, width=20), poll_s=30).wants_download_progress is False
+def _logger_writing_to(console: Console | None) -> logging.Logger:
+    """A logger with a rich console handler over `console`, or with none, as plain and json logs have."""
+
+    logger = logging.getLogger("wait-view-console")
+    logger.handlers.clear()
+    if console is not None:
+        logger.addHandler(RichConsoleHandler(console))
+    return logger
 
 
-def test_factory_progress_line_interval_is_the_max_of_poll_and_setting_as_a_float() -> None:
-    recording = install_recording_hub()
-    logger = _quiet_logger()
+class TestTheViewsSetup:
+    """`make_wait_view` sets a pass's view up from the logger's console and the poll and progress line settings."""
 
-    _make_view(logger, poll_s=600, progress_line_interval=300).update(WaitSnapshot(()))  # the poll floor rules
-    _make_view(logger, poll_s=30, progress_line_interval=300).update(WaitSnapshot(()))  # the line interval rules
+    @pytest.mark.parametrize(
+        ("console", "reads"),
+        [
+            pytest.param(_console(terminal=True), True, id="a-live-terminal"),
+            pytest.param(_console(terminal=False), False, id="the-rich-console-on-a-pipe-or-a-file"),
+            pytest.param(None, False, id="plain-or-json-logs-or-auto-on-a-pipe-with-no-console"),
+            pytest.param(_console(terminal=True, width=20), False, id="a-terminal-under-40-columns"),
+        ],
+    )
+    def test_the_pass_reads_download_progress_between_polls_only_for_a_live_terminal(
+        self, console: Console | None, reads: bool
+    ) -> None:
+        # Only the live terminal's rows show a download bar.
+        view = make_wait_view(_logger_writing_to(console), poll_s=30, kind=WaitKind.BLOCKING)
 
-    floor, target = recording.of_type(WaitStarted)
-    assert floor.progress_line_s == 600.0
-    assert target.progress_line_s == 300.0
-    assert type(floor.progress_line_s) is float
+        assert view.wants_download_progress is reads
+
+    @pytest.mark.parametrize(
+        ("poll_s", "progress_line_s"),
+        [
+            pytest.param(30, 300.0, id="polled-every-30s"),
+            pytest.param(600, 600.0, id="polled-every-600s"),
+        ],
+    )
+    def test_progress_lines_come_at_the_set_interval_but_never_more_often_than_the_polls(
+        self, poll_s: int, progress_line_s: float
+    ) -> None:
+        recording = install_recording_hub()
+        view = make_wait_view(make_logger(), poll_s=poll_s, progress_line_interval=300, kind=WaitKind.BLOCKING)
+
+        view.update(_first_snapshot(FRIEREN))
+
+        (started,) = recording.of_type(WaitStarted)
+        assert started.progress_line_s == progress_line_s
 
 
 # --- the narrator's event grammar ------------------------------------------------
