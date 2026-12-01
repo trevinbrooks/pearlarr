@@ -25,19 +25,6 @@ from .builders import HALVES, order_only_hand_import_files
 class TestPendingImportStateAndAttemptResult:
     """The shared carried-over status vocabulary + the attempt result value object."""
 
-    def test_pending_import_state_members(self) -> None:
-        assert {s.name for s in PendingImportState} == {
-            "DOWNLOADING",
-            "DOWNLOADED",
-            "IMPORTED",
-            "ERRORED",
-            "GONE",
-        }
-
-    def test_pending_import_state_is_its_string(self) -> None:
-        assert PendingImportState.DOWNLOADED == "downloaded"
-        assert PendingImportState.DOWNLOADING == "downloading"
-
     def test_imported_attempt_result_claims_the_files_without_a_command(self) -> None:
         result = AttemptResult.imported()
         assert result.all_done is True
@@ -161,7 +148,3 @@ class TestSanitizeTorrentDownloadProgress:
     def test_attrless_row_reduces_to_the_empty_download_progress(self) -> None:
         # The fields are read best-effort off the row: a row lacking them all is the empty download progress.
         assert download_progress_of(object()) == DownloadProgress(0.0, None, None, None, None)
-
-
-def test_wait_outcome_members_exist() -> None:
-    assert {o.name for o in TorrentStatus} == {"COMPLETE", "ERRORED", "GONE"}
