@@ -470,25 +470,17 @@ class TestMigrateConfigFile:
         assert path.read_bytes() == _FILE_FROM_1_5.encode()
         assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
 
-    def test_a_backup_that_cannot_be_written_fails_with_its_own_error(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # The disk fills before the backup lands, so the cleanup has no backup to remove. The error that
-        # comes out is still the full disk, which is the reason the log gives for the failed rewrite.
+    def test_a_backup_that_cannot_be_written_leaves_the_config_as_it_was(self, tmp_path: Path) -> None:
+        # A folder at the backup's path stands for a backup that can't be written: a full disk, or a path something
+        # else took. The config isn't replaced until its backup is written, and the rewrite's temp file goes.
         path = _config_file(tmp_path, _FILE_FROM_1_5)
-        real_open = os.open
+        (tmp_path / "config.yml.bak").mkdir()
 
-        def no_room_for_the_backup(target: str, flags: int, mode: int = 0o777) -> int:
-            if target.endswith(".bak"):
-                raise OSError(errno.ENOSPC, "No space left on device")
-            return real_open(target, flags, mode)
-
-        monkeypatch.setattr(config_mod.os, "open", no_room_for_the_backup)
-        with pytest.raises(OSError, match="No space left on device"):
+        with pytest.raises(OSError):  # IsADirectoryError on POSIX, PermissionError on Windows
             migrate_config_file(str(path))
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
+
+        assert path.read_bytes() == _FILE_FROM_1_5.encode()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml", "config.yml.bak"]
 
     def test_a_failed_swap_leaves_no_files_beside_the_config(
         self,
