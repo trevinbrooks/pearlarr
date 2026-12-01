@@ -49,25 +49,21 @@ class TestPendingImportStateAndAttemptResult:
         assert left.explained_by_order is explained
 
 
-class TestClassifyPendingImport:
-    """`classify_pending_import` reduces a poll's torrent status + `all_done` to a state."""
-
-    def test_gone(self) -> None:
-        assert classify_pending_import(TorrentStatus.GONE, False) is PendingImportState.GONE
-
-    def test_errored(self) -> None:
-        assert classify_pending_import(TorrentStatus.ERRORED, False) is PendingImportState.ERRORED
-
-    def test_unfinished_torrent_is_downloading(self) -> None:
-        assert classify_pending_import(None, False) is PendingImportState.DOWNLOADING
-
-    def test_complete_and_all_done_is_imported(self) -> None:
-        assert classify_pending_import(TorrentStatus.COMPLETE, True) is PendingImportState.IMPORTED
-
-    def test_complete_without_files_is_importing(self) -> None:
-        # The copy is still in flight -> downloaded, never imported, until the
-        # files are confirmed done.
-        assert classify_pending_import(TorrentStatus.COMPLETE, False) is PendingImportState.DOWNLOADED
+@pytest.mark.parametrize(
+    ("status", "all_done", "state"),
+    [
+        # A poll reads whether every episode is done only for a complete download.
+        pytest.param(TorrentStatus.GONE, False, PendingImportState.GONE, id="the-torrent-is-gone-from-qbittorrent"),
+        pytest.param(TorrentStatus.ERRORED, False, PendingImportState.ERRORED, id="the-download-errored"),
+        pytest.param(None, False, PendingImportState.DOWNLOADING, id="still-downloading"),
+        pytest.param(TorrentStatus.COMPLETE, False, PendingImportState.DOWNLOADED, id="downloaded-an-episode-not-done"),
+        pytest.param(TorrentStatus.COMPLETE, True, PendingImportState.IMPORTED, id="downloaded-every-episode-done"),
+    ],
+)
+def test_a_pending_import_takes_its_torrents_state_and_is_imported_only_when_every_episode_is_done(
+    status: TorrentStatus | None, all_done: bool, state: PendingImportState
+) -> None:
+    assert classify_pending_import(status, all_done) is state
 
 
 class TestSanitizeTorrentDownloadProgress:
