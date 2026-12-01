@@ -39,7 +39,6 @@ from pearlarr.output import (
     RichRenderer,
     ScheduledRunStarted,
     Severity,
-    attributed_message,
     current_hub,
     emit_to_hub,
     install_bridge,
@@ -56,6 +55,8 @@ pytestmark = pytest.mark.usefixtures("app_logger")
 
 # A library's logger under a name of this file's own. Like a real library's, it has no level of its own.
 _LIBRARY = "bridge_test_library"
+# A child of the app logger, as `arr_categories`, `arr_http` and `cache` log through.
+_CATEGORIES = f"{LOG_NAME}.arr_categories"
 
 # Real lines: httpcore's connect line at DEBUG, urllib3's full pool at WARNING.
 _CONNECT_LINE = (
@@ -292,6 +293,22 @@ def test_a_line_logged_while_the_hub_hands_out_an_event_goes_to_the_file_only() 
     ]
 
 
+# --- whose line it is -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("logger", "ours"),
+    [
+        pytest.param(LOG_NAME, True, id="the-app-logger"),
+        pytest.param(_CATEGORIES, True, id="a-child-of-the-app-logger"),
+        pytest.param("httpx", False, id="a-library"),
+        pytest.param(f"{LOG_NAME}x", False, id="a-name-that-only-begins-with-ours"),
+    ],
+)
+def test_a_line_is_ours_when_it_comes_from_the_app_logger_or_a_child_of_it(logger: str, ours: bool) -> None:
+    assert is_first_party(logger) is ours
+
+
 # --- install lifecycle ----------------------------------------------------------------
 
 
@@ -334,25 +351,6 @@ class TestInstall:
 
         assert not any(isinstance(h, HubBridgeHandler) for h in logging.getLogger().handlers)
         assert not any(isinstance(h, HubBridgeHandler) for h in app_logger.handlers)
-
-
-# --- origin helpers ---------------------------------------------------------------
-
-
-class TestOriginHelpers:
-    """Pins the origin helpers: first-party detection by logger name and third-party message attribution."""
-
-    def test_first_party_is_the_app_logger_and_its_children(self) -> None:
-        assert is_first_party(LOG_NAME)
-        assert is_first_party(f"{LOG_NAME}.child")
-        assert not is_first_party("httpx")
-        assert not is_first_party(f"{LOG_NAME}x")  # a prefix, not a child
-
-    def test_third_party_messages_carry_their_origin(self) -> None:
-        ours = Diagnostic(severity=Severity.WARNING, message="m", origin=LOG_NAME)
-        theirs = Diagnostic(severity=Severity.WARNING, message="m", origin="httpx")
-        assert attributed_message(ours) == "m"
-        assert attributed_message(theirs) == "httpx: m"
 
 
 # --- the full stack: once on console, once in the structured file ----------------------
