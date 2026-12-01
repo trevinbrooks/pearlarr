@@ -14,7 +14,7 @@ import pytest
 from pearlarr.console_features import ConsoleFeatures, detect_features
 from pearlarr.output import Phase, RowFinished, TorrentView, WaitFinished, WaitKind, WaitSnapshot, WaitStarted
 from pearlarr.output.console_lines import ConsoleLine
-from pearlarr.output.console_text import SeparatorRule, StyledLine
+from pearlarr.output.console_text import KeyValue, SeparatorRule, StyledLine
 from pearlarr.output.wait_lines import (
     ProgressLineThrottle,
     RowModel,
@@ -286,6 +286,19 @@ def test_an_order_only_row_says_why_then_lists_each_file_behind_its_key() -> Non
         "                DVD S07E02  [grp] Show Ending S1 - 02 [ABCD1234].mkv",
     ]
     assert {line.level for line in lines} == {logging.WARNING}
+
+
+def test_an_order_only_rows_reason_takes_the_outcome_lines_color_and_its_files_stay_plain() -> None:
+    event = _row_finished(Outcome.PARTIAL, left_for_hand_import=order_only_hand_import_files())
+
+    rows = [line.payload for line in row_finished_lines(event, _box_console())[1:]]
+
+    assert [(row.key, row.value_style) for row in rows if isinstance(row, KeyValue)] == [
+        ("reason", "yellow"),
+        ("", "yellow"),
+        ("files", None),
+        ("", None),
+    ]
 
 
 @pytest.mark.parametrize(
