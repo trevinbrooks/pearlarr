@@ -4,7 +4,8 @@
 Ruff's LOG015 bans the module-level `logging.*` convenience calls, but no
 lint rule can see a method call on an instance attribute - this canary is the
 enforcement for `logger.warning(...)` / `self.logger.error(...)` shapes,
-including the live stdlib aliases `warn` and `fatal`. `debug` is
+including the live stdlib aliases `warn` and `fatal`, and for a logger under
+whatever name a module binds to `getLogger(...)` (`_LOG`). `debug` is
 deliberately exempt: DEBUG chatter stays raw forever (the bridge files it).
 The allowlist names the one sanctioned straggler - `setup_logger`'s
 invalid-level critical in log.py - scoped to its enclosing function and pinned
@@ -32,12 +33,28 @@ class RawCall(NamedTuple):
     line: int
 
 
-def _is_logger_receiver(node: ast.expr) -> bool:
+def _logger_names(tree: ast.AST) -> frozenset[str]:
+    """The names a logger goes by in `tree`: `logger`, `_logger`, and every name it binds to a `getLogger(...)` call."""
+
+    bound: set[str] = set()
+    for node in ast.walk(tree):
+        match node:
+            case ast.Assign(
+                targets=[ast.Name(id=name) | ast.Attribute(attr=name)],
+                value=ast.Call(func=ast.Attribute(attr="getLogger") | ast.Name(id="getLogger")),
+            ):
+                bound.add(name)
+            case _:
+                pass
+    return frozenset({"logger", "_logger"} | bound)
+
+
+def _is_logger_receiver(node: ast.expr, logger_names: frozenset[str]) -> bool:
     """True when the call receiver's terminal identifier is a logger binding."""
 
     match node:
         case ast.Name(id=name) | ast.Attribute(attr=name):
-            return name in {"logger", "_logger"}
+            return name in logger_names
         case _:
             return False
 
@@ -58,6 +75,7 @@ def _raw_logging_calls(tree: ast.AST, rel: str) -> list[RawCall]:
             cursor = parents.get(cursor)
         return None
 
+    logger_names = _logger_names(tree)
     # ast.walk is breadth-first. Sort back into source order.
     return sorted(
         (
@@ -66,7 +84,7 @@ def _raw_logging_calls(tree: ast.AST, rel: str) -> list[RawCall]:
             if isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and node.func.attr in BANNED_METHODS
-            and _is_logger_receiver(node.func.value)
+            and _is_logger_receiver(node.func.value, logger_names)
         ),
         key=lambda call: call.line,
     )
@@ -74,8 +92,9 @@ def _raw_logging_calls(tree: ast.AST, rel: str) -> list[RawCall]:
 
 def test_the_scanner_catches_every_receiver_shape_and_exempts_debug() -> None:
     # The canary is only as good as its own detector: pin the shapes it must
-    # catch (bare, self., self._, chained, the warn/fatal aliases), the DEBUG
-    # exemption, and function attribution (the allowlist key).
+    # catch (bare, self., self._, chained, the warn/fatal aliases, a module
+    # logger under its own name), the DEBUG exemption, and function attribution
+    # (the allowlist key).
     source = (
         "logger.warning('a')\n"
         "self.logger.error('b')\n"
@@ -86,6 +105,9 @@ def test_the_scanner_catches_every_receiver_shape_and_exempts_debug() -> None:
         "self.logger.fatal('alias')\n"
         "logger.debug('exempt')\n"
         "self.console.log('not a logger')\n"
+        "_LOG = logging.getLogger('Pearlarr.cache')\n"
+        "_LOG.info('module logger')\n"
+        "_LOG.debug('exempt')\n"
     )
     hits = _raw_logging_calls(ast.parse(source), "synthetic.py")
     assert hits == [
@@ -95,6 +117,7 @@ def test_the_scanner_catches_every_receiver_shape_and_exempts_debug() -> None:
         RawCall("synthetic.py", "inner", "critical", 5),
         RawCall("synthetic.py", None, "warn", 6),
         RawCall("synthetic.py", None, "fatal", 7),
+        RawCall("synthetic.py", None, "info", 11),
     ]
 
 
