@@ -2,7 +2,7 @@
 """What the wait pass reads off a poll, and the words it ends a row with.
 
 A pending import's state, whether another TVDB order explains the files left for a hand import, the download bar a
-qBittorrent row gives, and the width of each outcome's word.
+qBittorrent row gives, and each outcome's kind and the width of its word.
 """
 
 from types import SimpleNamespace
@@ -16,6 +16,7 @@ from pearlarr.wait_types import (
     HandImportFile,
     LeftForHandImport,
     Outcome,
+    OutcomeKind,
     PendingImportState,
     TorrentStatus,
     classify_pending_import,
@@ -130,6 +131,39 @@ class TestDownloadBarReading:
         self, row: SimpleNamespace, bar: DownloadProgress
     ) -> None:
         assert download_progress_of(row) == bar
+
+
+@pytest.mark.parametrize(
+    ("kind", "outcomes"),
+    [
+        pytest.param(OutcomeKind.IMPORTED, {Outcome.IMPORTED}, id="imported"),
+        pytest.param(OutcomeKind.FAILED, {Outcome.GONE, Outcome.DOWNLOAD_ERRORED}, id="failed"),
+        pytest.param(
+            OutcomeKind.LEFT,
+            {
+                Outcome.DOWNLOAD_TIMED_OUT,
+                Outcome.NO_CONTENT_PATH,
+                Outcome.STILL_IMPORTING,
+                Outcome.SONARR_BUSY,
+                Outcome.NOT_READY,
+                Outcome.NOTHING_PLACED,
+                Outcome.PARTIAL,
+                Outcome.ATTEMPT_FAILED,
+                Outcome.QBITTORRENT_UNREACHABLE,
+            },
+            id="left",
+        ),
+        pytest.param(
+            OutcomeKind.IN_PROGRESS,
+            {Outcome.IMPORT_IN_PROGRESS, Outcome.AWAITING_IMPORT, Outcome.STILL_DOWNLOADING},
+            id="in-progress",
+        ),
+    ],
+)
+def test_each_outcome_is_counted_and_colored_as_one_kind(kind: OutcomeKind, outcomes: set[Outcome]) -> None:
+    # A row's kind is the count the tally puts it under, and its line's level, color and glyph. A row left is a
+    # warning. One in progress is a row a deferred pass leaves under way on purpose, and it isn't.
+    assert {outcome for outcome in Outcome if outcome.kind is kind} == outcomes
 
 
 def test_every_outcome_word_fits_the_state_column_so_its_rows_label_lines_up_with_the_title_rows() -> None:
