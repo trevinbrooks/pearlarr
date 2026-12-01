@@ -335,8 +335,7 @@ def live_model(snapshot: WaitSnapshot, features: ConsoleFeatures, kind: WaitKind
     )
 
 
-# Every Phase but FINISHED, drift-pinned (test_output_wait_render ties it to set(Phase)).
-# _overflow_text and wait_progress_line hand-list the same trio.
+# Every Phase but FINISHED. _overflow_text and wait_progress_line list the same three by hand.
 _PHASE_RANK = {Phase.IMPORTING: 0, Phase.DOWNLOADING: 1, Phase.NOT_POLLED: 2}
 
 
