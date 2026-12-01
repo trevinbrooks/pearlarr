@@ -17,11 +17,13 @@ from pearlarr.console_features import ConsoleFeatures, DetectedFeatures, block_b
 from .fakes import AsciiStringIO
 
 
-def _console(*, terminal: bool = True, width: int = 100, stream: io.StringIO | None = None) -> Console:
+def _console(
+    *, terminal: bool = True, width: int = 100, stream: io.StringIO | None = None, legacy_windows: bool = False
+) -> Console:
     return Console(
         file=stream if stream is not None else io.StringIO(),
         force_terminal=terminal,
-        legacy_windows=False,
+        legacy_windows=legacy_windows,
         width=width,
         height=30,
     )
@@ -39,6 +41,7 @@ class _Situation:
     term: str = "xterm-256color"
     width: int = 100
     ascii_only: bool = False
+    legacy_windows: bool = False
 
 
 class TestWhatAConsoleCanDo:
@@ -77,6 +80,12 @@ class TestWhatAConsoleCanDo:
                 ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=False, width=100, height=30),
                 id="a-terminal-that-cannot-encode-the-glyphs",
             ),
+            pytest.param(
+                # A Windows console with no escape-code support. rich keeps its last column free.
+                _Situation(legacy_windows=True),
+                ConsoleFeatures(can_redraw=True, can_color=True, can_unicode=False, width=99, height=30),
+                id="a-legacy-windows-console",
+            ),
         ],
     )
     def test_a_console_is_read_for_what_it_can_draw(
@@ -85,7 +94,12 @@ class TestWhatAConsoleCanDo:
         # rich reads the terminal's kind from TERM.
         monkeypatch.setenv("TERM", situation.term)
         stream = AsciiStringIO() if situation.ascii_only else io.StringIO()
-        console = _console(terminal=situation.terminal, width=situation.width, stream=stream)
+        console = _console(
+            terminal=situation.terminal,
+            width=situation.width,
+            stream=stream,
+            legacy_windows=situation.legacy_windows,
+        )
 
         assert detect_features(console) == features
 
