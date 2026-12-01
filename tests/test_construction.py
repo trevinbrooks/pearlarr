@@ -24,7 +24,7 @@ from seadex import Tracker
 from pearlarr import arr_run_services
 from pearlarr.arr_http import ARR_REQUEST_TIMEOUT_S
 from pearlarr.arr_models import RadarrMovie
-from pearlarr.arr_run_services import ArrRunDeps
+from pearlarr.arr_run_services import ArrRunDeps, QbitConnectionError
 from pearlarr.boot_flow import BootFlow
 from pearlarr.config import AppConfig, Arr
 from pearlarr.mappings import MappingResolver, MappingSources
@@ -265,3 +265,27 @@ def test_qbittorrent_gets_the_configs_options_and_the_arrs_timeout_unless_they_s
 
     assert isinstance(deps.qbit, _QbitStandIn)
     assert deps.qbit.settings == {"host": "http://qbit:8080", "username": "u", "password": "p", **settings}
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        pytest.param(qbittorrentapi.APIConnectionError("Connection refused"), id="unreachable"),
+        pytest.param(qbittorrentapi.LoginFailed("Unauthorized"), id="wrong-credentials"),
+    ],
+)
+def test_a_qbittorrent_that_refuses_the_login_fails_the_build_naming_its_settings(
+    monkeypatch: pytest.MonkeyPatch, build: _Build, refusal: Exception
+) -> None:
+    def refuse(self: _QbitStandIn) -> None:
+        raise refusal
+
+    monkeypatch.setattr(_QbitStandIn, "auth_log_in", refuse)
+
+    with pytest.raises(QbitConnectionError) as raised:
+        build(make_config(host="http://qbit:8080", username="u", password="p"))
+
+    assert str(raised.value) == (
+        "qBittorrent connection failed - check qbittorrent.host, qbittorrent.username, and qbittorrent.password in "
+        "your config"
+    )
