@@ -1,7 +1,7 @@
 # pyright: strict, reportPrivateUsage=false
-# reportPrivateUsage: the chain-shape and template-grammar pins are white-box
-# by design - they guard private wiring (chain order, template grammar) that a
-# mis-migration would only reveal in the field.
+# reportPrivateUsage: the template-grammar pin is white-box by design - it
+# guards private wiring (template grammar) that a mis-migration would only
+# reveal in the field.
 """The config schema-migration chain, the template splice, and the file rewrite.
 
 `tests/test_config.py::TestSchemaMigration` pins the load-path integration
@@ -30,11 +30,97 @@ from pearlarr.config import (
 )
 from pearlarr.config_migrations import (
     CONFIG_VERSION,
+    MigrationOutcome,
     declared_version,
     migrate_mapping,
     render_migrated_config,
 )
 from pearlarr.json_narrow import is_json_obj
+
+# A file made from a 1.5 release's template, filled in for Sonarr and with the AniDB lists switched off. It is
+# version 3 and holds every line of that template a later step converts.
+_FILE_FROM_1_5 = """\
+config_version: 3
+sonarr:
+  url: http://sonarr:8989
+  api_key: sonarr-key
+  ignore_movies_in_radarr: false
+seadex:
+  use_torrent_hash_to_filter: false
+imports:
+  wait_mode: hybrid
+  wait_timeout: 3600
+  ready_timeout: 600
+  mode: auto
+  pending_max_age_days: 14
+  digest_interval: 300
+advanced:
+  cache_time: 1
+mappings:
+  anime_mappings:
+  anidb_mappings: false
+  anibridge_mappings:
+"""
+
+# The notes a migration gives, word for word. A note is the only word a user gets that a setting changed.
+_PUBLIC_ONLY_DROPPED = "seadex.public_only was replaced by seadex.private_releases - dropped (behavior unchanged)"
+_CATEGORY_MOVED_TO_EACH_ARR = (
+    "imports.post_import_category is now per-arr - moved to sonarr.post_import_category "
+    "and radarr.post_import_category (same value, same behavior)"
+)
+_WAITING_NOW_ON = (
+    "imports.wait_mode now defaults to blocking (wait for downloads, then import them) - "
+    "set it to off to keep the previous disabled behavior"
+)
+_CATEGORY_NOW_ADOPTED = (
+    "an omitted torrent_category / post_import_category now adopts the matching category of that "
+    "arr's own qBittorrent download client - an explicit value overrides it, and an explicit "
+    'blank ("") keeps no category at all'
+)
+_PENDING_MAX_AGE_DROPPED = (
+    "imports.pending_max_age_days was removed - dropped "
+    "(a pending import now stays tracked until it imports or leaves qBittorrent)"
+)
+_IGNORE_MOVIES_WAS_OFF = "sonarr.ignore_movies_in_radarr was removed - dropped (it was off, so nothing changes)"
+_IGNORE_MOVIES_WAS_ON = (
+    "sonarr.ignore_movies_in_radarr was removed - dropped (Sonarr now checks a movie Radarr also has, "
+    "so it can be grabbed for Sonarr too. To ignore one, unmonitor its episode in Sonarr and turn on "
+    "sonarr.ignore_unmonitored)"
+)
+_HASH_FILTER_WAS_OFF = "seadex.use_torrent_hash_to_filter was removed - dropped (it was off, so nothing changes)"
+_HASH_FILTER_WAS_ON = (
+    "seadex.use_torrent_hash_to_filter was removed - dropped (a release is now compared with the files "
+    "the arr has, by release group and file size, so one whose files are gone or changed is grabbed "
+    "again even if Pearlarr grabbed it before. To ignore a title, add its AniList ID to "
+    "seadex.ignore_anilist_ids)"
+)
+_EVERY_KEY_RENAMED = (
+    "config keys were renamed - imports.wait_timeout is now imports.download_timeout; "
+    "imports.ready_timeout is now imports.import_timeout; "
+    "imports.digest_interval is now imports.progress_line_interval; "
+    "imports.mode is now imports.import_mode; "
+    "advanced.cache_time is now mappings.refresh_days; "
+    "mappings.anime_mappings is now mappings.anime_ids; "
+    "mappings.anidb_mappings is now mappings.anime_lists; "
+    "mappings.anibridge_mappings is now mappings.anibridge (same values, same behavior)"
+)
+_HYBRID_REWRITTEN = "imports.wait_mode hybrid was removed - rewritten to blocking (the same behavior)"
+
+
+def _read(text: str) -> dict[str, Json]:
+    """`text` read as a config file's mapping, the way a load reads it."""
+
+    mapping: object = yaml.safe_load(text)
+    assert is_json_obj(mapping)
+    return mapping
+
+
+def _config_file(tmp_path: Path, text: str) -> Path:
+    """`text` written as `config.yml`, byte for byte, so its newlines stay LF on every platform."""
+
+    path = tmp_path / "config.yml"
+    path.write_bytes(text.encode())
+    return path
 
 
 class TestDeclaredVersion:
@@ -53,313 +139,182 @@ class TestDeclaredVersion:
 
 
 class TestMigrateMapping:
-    """Each v0 conversion fires only on its historical spelling and lands on the old runtime behavior."""
+    """A mapping read from an older file is brought to the current version in place, and the notes say what changed.
 
-    def test_current_and_newer_mappings_are_untouched(self) -> None:
-        for version in (CONFIG_VERSION, CONFIG_VERSION + 1):
-            mapping: dict[str, Json] = {"config_version": version, "seadex": {"private_releases": "allow"}}
-            assert migrate_mapping(mapping) is None
-            assert mapping == {"config_version": version, "seadex": {"private_releases": "allow"}}
+    A step that finds nothing of its own says nothing, except step 3: its note goes to every file before version 3.
+    """
 
-    def test_v0_converts_removed_schema_and_nothing_else(self) -> None:
-        # Only removed keys/values convert. A never-valid value (the typo'd mode)
-        # passes through untouched for validation to reject by name. wait_mode
-        # is pinned so the v2 default-flip notice stays out of the count. The
-        # unconditional v3 category notice always comes.
-        mapping: dict[str, Json] = {
-            "seadex": {"public_only": False, "want_best": False},
-            "imports": {"mode": "hardlink", "wait_mode": "off"},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {
-            "config_version": CONFIG_VERSION,
-            "seadex": {"want_best": False},
-            "imports": {"import_mode": "hardlink", "wait_mode": "off"},
-        }
-        assert len(outcome.notes) == 3
-        assert "public_only" in outcome.notes[0]
-        assert "torrent_category" in outcome.notes[1]
-        assert "imports.mode is now imports.import_mode" in outcome.notes[2]
-
-    def test_v0_tolerates_absent_and_malformed_groups(self) -> None:
-        # A group that is not a mapping is validation's complaint, not a crash here.
-        mapping: dict[str, Json] = {"seadex": 5}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping["seadex"] == 5
-        assert mapping["config_version"] == CONFIG_VERSION
-
-    def test_v1_moves_post_import_category_onto_both_arrs(self) -> None:
-        # The old single key covered both arrs, so its value lands on both: an
-        # existing group keeps its keys, an absent one is created to carry it.
-        mapping: dict[str, Json] = {
-            "config_version": 1,
-            "sonarr": {"url": "http://s", "torrent_category": "anime"},
-            "imports": {"post_import_category": "seadex-done", "wait_mode": "blocking"},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {
-            "config_version": CONFIG_VERSION,
-            "sonarr": {"url": "http://s", "torrent_category": "anime", "post_import_category": "seadex-done"},
-            "radarr": {"post_import_category": "seadex-done"},
-            "imports": {"wait_mode": "blocking"},
-        }
-        assert "post_import_category is now per-arr" in outcome.notes[0]
-
-    def test_v1_category_move_tolerates_blank_and_malformed_arr_groups(self) -> None:
-        # A blank group means "all defaults" and is created to carry the value;
-        # a malformed one is left for validation to reject by name.
-        mapping: dict[str, Json] = {
-            "config_version": 1,
-            "sonarr": None,
-            "radarr": 5,
-            "imports": {"post_import_category": "done", "wait_mode": "off"},
-        }
-        migrate_mapping(mapping)
-        assert mapping["sonarr"] == {"post_import_category": "done"}
-        assert mapping["radarr"] == 5
-        imports = mapping["imports"]
-        assert is_json_obj(imports)
-        assert "post_import_category" not in imports
-
-    def test_v1_defaulted_wait_mode_gets_the_flip_notice(self) -> None:
-        # A file relying on the old off default now gets blocking: note it, but
-        # rewrite nothing. An explicit mode (even blank-invalid False from a
-        # bare YAML `off`) is the user's own and silences the notice.
-        defaulted: dict[str, Json] = {"config_version": 1, "imports": {"poll_interval": 10}}
-        outcome = migrate_mapping(defaulted)
-        assert outcome is not None
-        assert defaulted["imports"] == {"poll_interval": 10}
-        assert any("wait_mode" in note for note in outcome.notes)
-
-        pinned: dict[str, Json] = {"config_version": 1, "imports": {"wait_mode": False}}
-        outcome = migrate_mapping(pinned)
-        assert outcome is not None
-        assert all("wait_mode" not in note for note in outcome.notes)
-
-    def test_v2_to_v3_always_notes_the_category_flip(self) -> None:
-        # Note-only AND unconditional: whether the flip bites depends on
-        # connection state the mapping cannot see (env overrides, qBittorrent
-        # credentials added after the version was written), and a written v3 version forecloses any
-        # later notice. The `""` opt-out spelling goes in the note text.
-        mapping: dict[str, Json] = {"config_version": 2, "radarr": {"url": "http://r"}}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "radarr": {"url": "http://r"}}
-        assert len(outcome.notes) == 1
-        assert "torrent_category" in outcome.notes[0]
-        assert '("")' in outcome.notes[0]
-
-        pinned: dict[str, Json] = {
-            "config_version": 2,
-            "sonarr": {"url": "http://s", "torrent_category": "anime", "post_import_category": "done"},
-        }
-        outcome = migrate_mapping(pinned)
-        assert outcome is not None
-        assert len(outcome.notes) == 1
-
-    def test_v3_to_v4_drops_pending_max_age_days_with_a_note(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 3, "imports": {"pending_max_age_days": 30, "poll_interval": 10}}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "imports": {"poll_interval": 10}}
-        (note,) = outcome.notes
-        assert note == (
-            "imports.pending_max_age_days was removed - dropped "
-            "(a pending import now stays tracked until it imports or leaves qBittorrent)"
-        )
-
-    def test_v3_without_pending_max_age_days_migrates_with_no_note(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 3, "imports": {"poll_interval": 10}}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "imports": {"poll_interval": 10}}
-        assert outcome.notes == ()
-
-    # A quoted "true" loaded as on, so it gets the note too.
-    @pytest.mark.parametrize("value", [True, "true"])
-    def test_v4_to_v5_drops_ignore_movies_in_radarr_and_says_what_changes_when_it_was_on(self, value: Json) -> None:
-        mapping: dict[str, Json] = {
-            "config_version": 4,
-            "sonarr": {"url": "http://s", "ignore_movies_in_radarr": value},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "sonarr": {"url": "http://s"}}
-        (note,) = outcome.notes
-        assert note == (
-            "sonarr.ignore_movies_in_radarr was removed - dropped (Sonarr now checks a movie Radarr also has, "
-            "so it can be grabbed for Sonarr too. To ignore one, unmonitor its episode in Sonarr and turn on "
-            "sonarr.ignore_unmonitored)"
-        )
-
-    @pytest.mark.parametrize("value", [False, None])
-    def test_v4_to_v5_notes_nothing_changes_when_ignore_movies_in_radarr_was_off(self, value: Json) -> None:
-        mapping: dict[str, Json] = {
-            "config_version": 4,
-            "sonarr": {"url": "http://s", "ignore_movies_in_radarr": value},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "sonarr": {"url": "http://s"}}
-        (note,) = outcome.notes
-        assert note == "sonarr.ignore_movies_in_radarr was removed - dropped (it was off, so nothing changes)"
-
-    # A group without the key, and a malformed one, which is left for validation to reject by name.
-    @pytest.mark.parametrize("sonarr", [{"url": "http://s"}, 5])
-    def test_v4_without_ignore_movies_in_radarr_migrates_with_no_note(self, sonarr: Json) -> None:
-        mapping: dict[str, Json] = {"config_version": 4, "sonarr": sonarr}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "sonarr": sonarr}
-        assert outcome.notes == ()
-
-    # A quoted "true" loaded as on, so it gets the note too.
-    @pytest.mark.parametrize("value", [True, "true"])
-    def test_v5_to_v6_drops_the_hash_filter_and_says_what_changes_when_it_was_on(self, value: Json) -> None:
-        mapping: dict[str, Json] = {
-            "config_version": 5,
-            "seadex": {"want_best": False, "use_torrent_hash_to_filter": value},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "seadex": {"want_best": False}}
-        (note,) = outcome.notes
-        assert note == (
-            "seadex.use_torrent_hash_to_filter was removed - dropped (a release is now compared with the files "
-            "the arr has, by release group and file size, so one whose files are gone or changed is grabbed "
-            "again even if Pearlarr grabbed it before. To ignore a title, add its AniList ID to "
-            "seadex.ignore_anilist_ids)"
-        )
-
-    @pytest.mark.parametrize("value", [False, None])
-    def test_v5_to_v6_notes_nothing_changes_when_the_hash_filter_was_off(self, value: Json) -> None:
-        mapping: dict[str, Json] = {
-            "config_version": 5,
-            "seadex": {"want_best": False, "use_torrent_hash_to_filter": value},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "seadex": {"want_best": False}}
-        assert outcome.notes == (
-            "seadex.use_torrent_hash_to_filter was removed - dropped (it was off, so nothing changes)",
-        )
-
-    # A group without the key, and a malformed one, which is left for validation to reject by name.
-    @pytest.mark.parametrize("seadex", [{"want_best": False}, 5])
-    def test_v5_without_the_hash_filter_migrates_with_no_note(self, seadex: Json) -> None:
-        mapping: dict[str, Json] = {"config_version": 5, "seadex": seadex}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping == {"config_version": CONFIG_VERSION, "seadex": seadex}
-        assert outcome.notes == ()
-
-    def test_v6_to_v7_renames_a_key_within_its_group(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 6, "imports": {"wait_timeout": 7, "poll_interval": 10}}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping["imports"] == {"download_timeout": 7, "poll_interval": 10}
-
-    @pytest.mark.parametrize("blank", [False, True])
-    def test_v6_to_v7_moves_cache_time_into_a_group_that_is_absent_or_blank(self, *, blank: bool) -> None:
-        mapping: dict[str, Json] = {"config_version": 6, "advanced": {"cache_time": 3}}
-        if blank:
-            mapping["mappings"] = None
-        migrate_mapping(mapping)
-        assert mapping["mappings"] == {"refresh_days": 3}
-        assert mapping["advanced"] == {}
-
-    def test_v6_to_v7_leaves_a_malformed_target_group_for_validation(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 6, "advanced": {"cache_time": 3}, "mappings": 5}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert outcome.notes == ()
-        assert mapping["mappings"] == 5
-        assert mapping["advanced"] == {"cache_time": 3}
-
-    def test_v6_to_v7_keeps_the_old_key_when_the_new_one_is_already_set(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 6, "imports": {"wait_timeout": 7, "download_timeout": 9}}
-        migrate_mapping(mapping)
-        assert mapping["imports"] == {"wait_timeout": 7, "download_timeout": 9}
-
-    def test_v6_to_v7_rewrites_hybrid_to_blocking_with_a_note(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 6, "imports": {"wait_mode": "hybrid"}}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert mapping["imports"] == {"wait_mode": "blocking"}
-        assert outcome.notes == ("imports.wait_mode hybrid was removed - rewritten to blocking (the same behavior)",)
-
-    def test_v6_to_v7_gives_one_note_for_all_the_renamed_keys(self) -> None:
-        mapping: dict[str, Json] = {
-            "config_version": 6,
-            "imports": {"wait_timeout": 7, "ready_timeout": 8},
-            "advanced": {"cache_time": 3},
-        }
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        (note,) = outcome.notes
-        assert note == (
-            "config keys were renamed - imports.wait_timeout is now imports.download_timeout; "
-            "imports.ready_timeout is now imports.import_timeout; "
-            "advanced.cache_time is now mappings.refresh_days (same values, same behavior)"
-        )
-
-    def test_v6_to_v7_without_a_renamed_key_or_hybrid_has_no_note(self) -> None:
-        mapping: dict[str, Json] = {"config_version": 6, "imports": {"wait_mode": "off"}, "advanced": 5}
-        outcome = migrate_mapping(mapping)
-        assert outcome is not None
-        assert outcome.notes == ()
-
-    def test_the_chain_is_contiguous_and_ends_at_the_current_version(self) -> None:
-        # Declaration order IS application order: pin that the steps run 1..N
-        # with no gap, and that bumping CONFIG_VERSION without its step (or
-        # reordering the tuple) fails here instead of mis-migrating in the field.
-        versions = tuple(step.to_version for step in config_migrations._MIGRATIONS)
-        assert versions == tuple(range(1, CONFIG_VERSION + 1))
-
-
-class TestV7KeyRenamesLoad:
-    """An older file loads onto each new key through validation, so a typo in the table fails here."""
-
+    # Step 3 changes nothing, but whether its change matters depends on qBittorrent's categories, which a file can't
+    # show. A wait_mode of off is the user's own and stays.
     @pytest.mark.parametrize(
-        ("old", "new", "value"),
+        ("version", "notes"),
         [
-            pytest.param(("imports", "wait_timeout"), ("imports", "download_timeout"), 7, id="download_timeout"),
-            pytest.param(("imports", "ready_timeout"), ("imports", "import_timeout"), 8, id="import_timeout"),
-            pytest.param(("imports", "digest_interval"), ("imports", "progress_line_interval"), 9, id="line_interval"),
-            pytest.param(("imports", "mode"), ("imports", "import_mode"), "copy", id="import_mode"),
-            pytest.param(("advanced", "cache_time"), ("mappings", "refresh_days"), 3, id="refresh_days"),
-            pytest.param(("mappings", "anime_mappings"), ("mappings", "anime_ids"), False, id="anime_ids"),
-            pytest.param(("mappings", "anidb_mappings"), ("mappings", "anime_lists"), False, id="anime_lists"),
-            pytest.param(("mappings", "anibridge_mappings"), ("mappings", "anibridge"), False, id="anibridge"),
+            pytest.param(2, (_CATEGORY_NOW_ADOPTED,), id="version-2"),
+            pytest.param(3, (), id="version-3"),
         ],
     )
-    def test_each_renamed_key_loads_under_its_new_name(
+    def test_a_file_with_nothing_to_convert_is_told_only_of_the_category_change_before_version_3(
         self,
-        tmp_path: Path,
-        old: tuple[str, str],
-        new: tuple[str, str],
-        value: Json,
+        version: int,
+        notes: tuple[str, ...],
     ) -> None:
-        path = tmp_path / "config.yml"
-        path.write_text(yaml.safe_dump({"config_version": 6, old[0]: {old[1]: value}}), encoding="utf-8")
+        mapping = _read(f"config_version: {version}\nimports:\n  wait_mode: 'off'\n")
 
-        loaded = AppConfig.load(str(path))
+        outcome = migrate_mapping(mapping)
 
-        assert loaded.model_dump()[new[0]][new[1]] == value
+        assert mapping == {"config_version": CONFIG_VERSION, "imports": {"wait_mode": "off"}}
+        assert outcome == MigrationOutcome(from_version=version, notes=notes)
 
-    def test_a_version_3_file_loads_a_renamed_key_beside_a_removed_one(self, tmp_path: Path) -> None:
-        path = tmp_path / "config.yml"
-        path.write_text(
-            yaml.safe_dump({"config_version": 3, "imports": {"pending_max_age_days": 30, "wait_timeout": 7}}),
-            encoding="utf-8",
+    def test_a_file_with_no_version_comes_through_steps_1_to_3_in_order(self) -> None:
+        # public_only is from before 1.0.0, and a file that doesn't set wait_mode gets step 2's note.
+        mapping = _read("seadex:\n  public_only: false\n")
+
+        outcome = migrate_mapping(mapping)
+
+        assert mapping == {"config_version": CONFIG_VERSION, "seadex": {}}
+        assert outcome == MigrationOutcome(
+            from_version=0,
+            notes=(_PUBLIC_ONLY_DROPPED, _WAITING_NOW_ON, _CATEGORY_NOW_ADOPTED),
         )
 
-        loaded = AppConfig.load(str(path))
+    def test_a_version_1_post_import_category_moves_onto_both_arrs_a_blank_one_included(self) -> None:
+        mapping = _read(
+            "config_version: 1\n"
+            "sonarr:\n  url: http://sonarr:8989\n"
+            "radarr:\n"
+            "imports:\n  post_import_category: seadex-done\n  wait_mode: 'off'\n"
+        )
 
-        assert loaded.imports.download_timeout == 7
+        outcome = migrate_mapping(mapping)
+
+        assert mapping == {
+            "config_version": CONFIG_VERSION,
+            "sonarr": {"url": "http://sonarr:8989", "post_import_category": "seadex-done"},
+            "radarr": {"post_import_category": "seadex-done"},
+            "imports": {"wait_mode": "off"},
+        }
+        assert outcome == MigrationOutcome(
+            from_version=1,
+            notes=(_CATEGORY_MOVED_TO_EACH_ARR, _CATEGORY_NOW_ADOPTED),
+        )
+
+    # Version 2 turned waiting on by default. The 1.0 template wrote wait_mode: 'off', and a bare off reads as false.
+    @pytest.mark.parametrize(
+        ("imports", "notes"),
+        [
+            pytest.param("imports:\n  wait_mode: 'off'\n", (_CATEGORY_NOW_ADOPTED,), id="off"),
+            pytest.param("imports:\n  wait_mode: off\n", (_CATEGORY_NOW_ADOPTED,), id="bare-off"),
+            pytest.param("imports:\n  wait_mode:\n", (_WAITING_NOW_ON, _CATEGORY_NOW_ADOPTED), id="blank"),
+            pytest.param("imports:\n  poll_interval: 30\n", (_WAITING_NOW_ON, _CATEGORY_NOW_ADOPTED), id="not-there"),
+            pytest.param("", (_WAITING_NOW_ON, _CATEGORY_NOW_ADOPTED), id="no-imports-group"),
+        ],
+    )
+    def test_a_version_1_file_that_left_wait_mode_to_its_default_is_told_waiting_is_now_on(
+        self,
+        imports: str,
+        notes: tuple[str, ...],
+    ) -> None:
+        outcome = migrate_mapping(_read(f"config_version: 1\n{imports}"))
+
+        assert outcome == MigrationOutcome(from_version=1, notes=notes)
+
+    def test_a_file_from_1_5_comes_through_steps_4_to_7_in_order(self) -> None:
+        mapping = _read(_FILE_FROM_1_5)
+
+        outcome = migrate_mapping(mapping)
+
+        assert mapping == {
+            "config_version": CONFIG_VERSION,
+            "sonarr": {"url": "http://sonarr:8989", "api_key": "sonarr-key"},
+            "seadex": {},
+            "imports": {
+                "wait_mode": "blocking",
+                "download_timeout": 3600,
+                "import_timeout": 600,
+                "progress_line_interval": 300,
+                "import_mode": "auto",
+            },
+            "advanced": {},
+            "mappings": {"refresh_days": 1, "anime_ids": None, "anime_lists": False, "anibridge": None},
+        }
+        assert outcome == MigrationOutcome(
+            from_version=3,
+            notes=(
+                _PENDING_MAX_AGE_DROPPED,
+                _IGNORE_MOVIES_WAS_OFF,
+                _HASH_FILTER_WAS_OFF,
+                _EVERY_KEY_RENAMED,
+                _HYBRID_REWRITTEN,
+            ),
+        )
+
+    # A blank or false value was off. Any other value was on: a quoted "true" loaded as on.
+    @pytest.mark.parametrize(
+        ("line", "note"),
+        [
+            pytest.param("  ignore_movies_in_radarr: true\n", _IGNORE_MOVIES_WAS_ON, id="on"),
+            pytest.param("  ignore_movies_in_radarr: 'true'\n", _IGNORE_MOVIES_WAS_ON, id="quoted-on"),
+            pytest.param("  ignore_movies_in_radarr: false\n", _IGNORE_MOVIES_WAS_OFF, id="off"),
+            pytest.param("  ignore_movies_in_radarr:\n", _IGNORE_MOVIES_WAS_OFF, id="blank"),
+        ],
+    )
+    def test_ignore_movies_in_radarr_is_dropped_saying_what_changes_if_it_was_on(self, line: str, note: str) -> None:
+        mapping = _read(f"config_version: 3\nsonarr:\n{line}")
+
+        outcome = migrate_mapping(mapping)
+
+        assert mapping == {"config_version": CONFIG_VERSION, "sonarr": {}}
+        assert outcome == MigrationOutcome(from_version=3, notes=(note,))
+
+    # A blank or false value was off. Any other value was on: a quoted "true" loaded as on.
+    @pytest.mark.parametrize(
+        ("line", "note"),
+        [
+            pytest.param("  use_torrent_hash_to_filter: true\n", _HASH_FILTER_WAS_ON, id="on"),
+            pytest.param("  use_torrent_hash_to_filter: 'true'\n", _HASH_FILTER_WAS_ON, id="quoted-on"),
+            pytest.param("  use_torrent_hash_to_filter: false\n", _HASH_FILTER_WAS_OFF, id="off"),
+            pytest.param("  use_torrent_hash_to_filter:\n", _HASH_FILTER_WAS_OFF, id="blank"),
+        ],
+    )
+    def test_use_torrent_hash_to_filter_is_dropped_saying_what_changes_if_it_was_on(self, line: str, note: str) -> None:
+        mapping = _read(f"config_version: 3\nseadex:\n{line}")
+
+        outcome = migrate_mapping(mapping)
+
+        assert mapping == {"config_version": CONFIG_VERSION, "seadex": {}}
+        assert outcome == MigrationOutcome(from_version=3, notes=(note,))
+
+    def test_cache_time_moves_into_a_mappings_group_the_file_does_not_have(self) -> None:
+        mapping = _read("config_version: 3\nadvanced:\n  cache_time: 3\n")
+
+        migrate_mapping(mapping)
+
+        assert mapping == {"config_version": CONFIG_VERSION, "advanced": {}, "mappings": {"refresh_days": 3}}
+
+    def test_an_old_key_stays_when_its_new_name_is_already_set(self) -> None:
+        # No release wrote both names, but a user who adds the new one to a version 3 file by hand has both. The
+        # old key stays for validation to refuse, so the value under the new name is never replaced.
+        mapping = _read("config_version: 3\nimports:\n  wait_timeout: 3600\n  download_timeout: 7200\n")
+
+        migrate_mapping(mapping)
+
+        assert mapping == {
+            "config_version": CONFIG_VERSION,
+            "imports": {"wait_timeout": 3600, "download_timeout": 7200},
+        }
+
+    def test_a_group_written_as_a_value_is_left_for_validation_to_refuse_by_name(self, tmp_path: Path) -> None:
+        # A URL written on the group's own line, in a file whose category step 2 moves into that group.
+        path = _config_file(
+            tmp_path,
+            "config_version: 1\nsonarr: http://sonarr:8989\nimports:\n  post_import_category: seadex-done\n",
+        )
+
+        with pytest.raises(ValidationError) as refused:
+            AppConfig.load(str(path))
+
+        (error,) = refused.value.errors()
+        assert error["loc"] == ("sonarr",)
 
 
 class TestRenderMigratedConfig:
