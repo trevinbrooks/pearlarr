@@ -387,6 +387,19 @@ class TestMigrateConfigFile:
         assert (path.stat().st_mode & 0o777) == 0o600
         assert (Path(f"{path}.bak").stat().st_mode & 0o777) == 0o600
 
+    @pytest.mark.skipif(os.name != "posix", reason="mode bits are POSIX-only")
+    def test_a_backup_already_there_and_readable_by_others_is_owner_only_after(self, tmp_path: Path) -> None:
+        # A copy the user made by hand, readable by others like any file they write. The rewrite's backup takes its
+        # place, and it holds the API keys.
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
+        backup = tmp_path / "config.yml.bak"
+        backup.write_bytes(_FILE_FROM_1_5.encode())
+        backup.chmod(0o644)
+
+        migrate_config_file(str(path))
+
+        assert (backup.stat().st_mode & 0o777) == 0o600
+
     @pytest.mark.skipif(os.name != "posix", reason="symlink creation needs privileges on Windows")
     def test_a_symlinked_config_rewrites_the_target_and_keeps_the_link(self, tmp_path: Path) -> None:
         # Nix, Ansible and compose setups hand the config over as a link. Replacing the link with a file would
