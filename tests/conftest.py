@@ -182,8 +182,7 @@ def isolate_data_dir(
     `mappings.py`, and `test_cli_cache` does destructive cache ops keyed off it - one
     forgotten `setenv` would touch the developer's real data dir. Tests that set
     the env themselves still override this default. `@pytest.mark.real_data_dir`
-    opts fully out (`test_paths` and the `@realdata` parity suite, which need
-    the real dir / manage the env directly).
+    opts fully out (the `@realdata` parity suite, which needs the real dir).
     """
 
     # `request.keywords` aggregates the item's markers (incl. class/module

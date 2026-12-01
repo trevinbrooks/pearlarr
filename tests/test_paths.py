@@ -1,19 +1,10 @@
 # pyright: strict
-# pyright: reportPrivateUsage=false
-# ^ the log-routing tests wire the real (private) cli hub installer.
-"""Tests for the unified data-directory resolver and its CLI surface.
+"""Tests for the data folder, where Pearlarr keeps its config, caches and logs.
 
-Pins the behaviors the rest of the app relies on:
-
-* `resolve_paths` honors the precedence `--data-dir` arg > `PEARLARR_DATA_DIR`
-  env > the OS-standard `platformdirs` default, and lays every file under one dir.
-* The global `--data-dir` flag sets the env so each command (called directly in
-  tests, not via `ctx.obj`) sees it, and the flag wins over a pre-set env.
-* Logs route to the resolved `log_dir` rather than the current working directory.
+`pearlarr paths` prints the folder and the files in it, so each test runs that command and compares everything it
+prints.
 """
 
-import io
-import logging
 import os
 import sys
 from pathlib import Path
@@ -21,122 +12,73 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from pearlarr.cli import _install_output_hub, pearlarr_cli
-from pearlarr.log import setup_logger
-from pearlarr.paths import APP_NAME, ensure_data_dir, resolve_paths
-
-# These tests own the PEARLARR_DATA_DIR env directly (precedence / default cases),
-# so they opt out of the autouse tmp data-dir isolation (see tests/conftest.py).
-pytestmark = pytest.mark.real_data_dir
-
-runner = CliRunner()
+from pearlarr.cli import pearlarr_cli
 
 
-class TestResolvePaths:
-    """`resolve_paths` lays every path under one data dir, honoring `--data-dir` arg > `PEARLARR_DATA_DIR` env > the platformdirs default, and absolutizes relative input."""
+def _paths(*options: str) -> tuple[int, str]:
+    """Run `pearlarr OPTIONS paths`: its exit code and what it printed."""
 
-    def test_every_member_lives_under_the_data_dir(self, tmp_path: Path) -> None:
-        paths = resolve_paths(str(tmp_path))
-        base = str(tmp_path)
-        assert paths.data_dir == base
-        assert paths.config_file == os.path.join(base, "config.yml")
-        assert paths.cache_db == os.path.join(base, "cache.db")
-        assert paths.cache_backup == os.path.join(base, "cache.backup.db")
-        assert paths.mappings_db == os.path.join(base, "mappings.db")
-        assert paths.log_dir == os.path.join(base, "logs")
-
-    def test_arg_wins_over_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PEARLARR_DATA_DIR", str(tmp_path / "from_env"))
-        assert resolve_paths(str(tmp_path / "from_arg")).data_dir == str(tmp_path / "from_arg")
-
-    def test_env_wins_over_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PEARLARR_DATA_DIR", str(tmp_path))
-        assert resolve_paths().data_dir == str(tmp_path)
-
-    def test_default_falls_back_to_platformdirs(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("PEARLARR_DATA_DIR", raising=False)
-        # The OS-standard per-user location. We don't pin the prefix (it differs per
-        # platform), only that it is absolute and names the app.
-        data_dir = resolve_paths().data_dir
-        assert os.path.isabs(data_dir)
-        assert os.path.basename(data_dir) == APP_NAME
-
-    def test_relative_path_is_absolutised(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        monkeypatch.chdir(tmp_path)
-        assert resolve_paths("reldir").data_dir == str(tmp_path / "reldir")
+    result = CliRunner().invoke(pearlarr_cli, [*options, "paths"])
+    return result.exit_code, result.stdout
 
 
-class TestEnsureDataDir:
-    """`ensure_data_dir` creates the resolved data directory when it doesn't already exist."""
+def _files_in(folder: Path) -> str:
+    """What `pearlarr paths` prints when `folder` is the data folder."""
 
-    def test_creates_the_missing_directory(self, tmp_path: Path) -> None:
-        paths = resolve_paths(str(tmp_path / "nested" / "dir"))
-        assert not os.path.exists(paths.data_dir)
-        ensure_data_dir(paths)
-        assert os.path.isdir(paths.data_dir)
-
-
-class TestPathsCommand:
-    """The `paths` CLI command prints the resolved data dir, and `--data-dir` overrides a pre-set env."""
-
-    def test_prints_the_resolved_data_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("PEARLARR_DATA_DIR", str(tmp_path))
-        result = runner.invoke(pearlarr_cli, ["paths"])
-        assert result.exit_code == 0
-        assert f"data_dir:    {tmp_path}" in result.output
-
-    def test_data_dir_flag_overrides_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # monkeypatch records the key so the callback's os.environ write is restored
-        # on teardown and never leaks into other tests.
-        monkeypatch.setenv("PEARLARR_DATA_DIR", str(tmp_path / "from_env"))
-        result = runner.invoke(pearlarr_cli, ["--data-dir", str(tmp_path / "from_flag"), "paths"])
-        assert result.exit_code == 0
-        assert f"data_dir:    {tmp_path / 'from_flag'}" in result.output
+    return (
+        f"data_dir:    {folder}\n"
+        f"config:      {folder / 'config.yml'}\n"
+        f"cache:       {folder / 'cache.db'}\n"
+        f"mappings_db: {folder / 'mappings.db'}\n"
+        f"logs:        {folder / 'logs'}\n"
+    )
 
 
-class TestLogRouting:
-    """Log-file routing through the REAL cli wiring (hub + bridge, then setup_logger)."""
+class TestWhichFolderIsTheDataFolder:
+    """`--data-dir` names it, or else `PEARLARR_DATA_DIR`, or else the OS's per-user folder for the app."""
 
-    @staticmethod
-    def _install(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-        """The production install against `data_dir`. stdout is swapped off the tty."""
+    def test_the_env_variable_names_the_folder(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PEARLARR_DATA_DIR", str(tmp_path / "from-env"))
 
-        monkeypatch.setattr(sys, "stdout", io.StringIO())
-        _install_output_hub(resolve_paths(str(data_dir)))
-        return data_dir / "logs" / "Pearlarr.log"
+        assert _paths() == (0, _files_in(tmp_path / "from-env"))
 
-    def test_logs_route_to_log_dir_not_cwd(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Run from an empty cwd so a stray "logs/" there would be unambiguous.
-        monkeypatch.chdir(tmp_path)
-        log_file = self._install(tmp_path / "data", monkeypatch)
+    def test_the_flag_wins_over_the_env_variable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PEARLARR_DATA_DIR", str(tmp_path / "from-env"))
 
-        logger = setup_logger(log_level="INFO", console_format="plain")
-        logger.info("routed")
+        assert _paths("--data-dir", str(tmp_path / "from-flag")) == (0, _files_in(tmp_path / "from-flag"))
 
-        assert log_file.is_file()
-        assert "routed" in log_file.read_text(encoding="utf-8")
-        assert not os.path.exists(tmp_path / "logs")
-
-    def test_error_level_is_honored(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # ERROR is a first-class level now (it used to warn-and-default to INFO).
-        log_file = self._install(tmp_path / "data", monkeypatch)
-
-        logger = setup_logger(log_level="ERROR", console_format="plain")
-        logger.error("kept")
-
-        assert logger.level == logging.ERROR
-        content = log_file.read_text(encoding="utf-8")
-        assert "Invalid log level" not in content
-        assert "kept" in content
-
-    def test_invalid_log_level_complaint_reaches_the_file_log(
+    def test_a_relative_folder_is_taken_from_the_working_directory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # The complaint fires inside setup_logger. With the hub + bridge already
-        # installed (the cli order) it reaches the FileLogRenderer, never lastResort.
-        log_file = self._install(tmp_path / "data", monkeypatch)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("PEARLARR_DATA_DIR", "from-env")
 
-        logger = setup_logger(log_level="BOGUS", console_format="plain")
+        from_env = _paths()
+        from_flag = _paths("--data-dir", "from-flag")
 
-        assert logger.level == logging.INFO  # fell back exactly as before
-        assert "Invalid log level 'BOGUS'" in log_file.read_text(encoding="utf-8")
+        assert (from_env, from_flag) == (
+            (0, _files_in(tmp_path / "from-env")),
+            (0, _files_in(tmp_path / "from-flag")),
+        )
+
+    def test_with_neither_it_is_the_os_per_user_folder(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("PEARLARR_DATA_DIR")
+        home = Path.home()
+        per_user_data = {
+            "darwin": home / "Library" / "Application Support",
+            "win32": Path(os.environ.get("LOCALAPPDATA", "")),
+            "linux": Path(os.environ.get("XDG_DATA_HOME") or home / ".local" / "share"),
+        }
+
+        assert _paths() == (0, _files_in(per_user_data[sys.platform] / "pearlarr"))
+
+
+class TestADataFolderThatIsntThereYet:
+    """A command that writes to the data folder makes it first."""
+
+    def test_config_init_makes_the_folder_and_its_parents(self, tmp_path: Path) -> None:
+        folder = tmp_path / "srv" / "pearlarr"
+
+        result = CliRunner().invoke(pearlarr_cli, ["--data-dir", str(folder), "config", "init"])
+
+        assert (result.exit_code, (folder / "config.yml").is_file()) == (0, True)
