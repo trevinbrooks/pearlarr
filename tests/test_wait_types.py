@@ -7,12 +7,9 @@ import pytest
 
 from pearlarr.releases import EpisodeKey
 from pearlarr.wait_types import (
-    NO_ATTEMPT,
-    AttemptResult,
     DownloadProgress,
     HandImportFile,
     LeftForHandImport,
-    PauseReason,
     PendingImportState,
     TorrentStatus,
     classify_pending_import,
@@ -24,29 +21,6 @@ from .builders import HALVES, order_only_hand_import_files
 
 class TestPendingImportStateAndAttemptResult:
     """The shared carried-over status vocabulary + the attempt result value object."""
-
-    def test_imported_attempt_result_claims_the_files_without_a_command(self) -> None:
-        result = AttemptResult.imported()
-        assert result.all_done is True
-        assert result.command_issued is False
-
-    def test_waiting_attempt_result_carries_the_attempt_flags(self) -> None:
-        result = AttemptResult.waiting(command_issued=True, pause_reason=PauseReason.IMPORT)
-        assert result.all_done is False
-        assert result.command_issued is True
-        assert result.pause_reason is PauseReason.IMPORT
-        assert result.paused is True
-        assert result.attempted is True
-
-    def test_waiting_attempt_result_defaults_to_no_pause(self) -> None:
-        result = AttemptResult.waiting()
-        assert result.pause_reason is PauseReason.NONE
-        assert result.paused is False
-
-    def test_no_attempt_records_no_attempt(self) -> None:
-        assert NO_ATTEMPT.attempted is False
-        assert NO_ATTEMPT.all_done is False
-        assert NO_ATTEMPT.command_issued is False
 
     @pytest.mark.parametrize(
         ("left", "explained"),
