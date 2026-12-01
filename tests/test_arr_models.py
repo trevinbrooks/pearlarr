@@ -8,6 +8,7 @@ import pytest
 from pearlarr.arr_models import (
     AlternateTitle,
     CommandResource,
+    DownloadClientRecord,
     HistoryPage,
     HistoryRecord,
     MatchedEpisode,
@@ -330,3 +331,28 @@ def test_history_page_reads_total_records() -> None:
 
     assert HistoryPage.model_validate({"records": [], "totalRecords": 250}).total_records == 250
     assert HistoryPage.model_validate({"records": []}).total_records == 0
+
+
+def test_download_client_reads_junk_as_disabled_and_last_and_drops_a_junk_field_alone() -> None:
+    """A junk `enable` reads as disabled and a junk `priority` as the lowest, 50: a junk client never comes first.
+
+    A junk `fields[]` element drops alone, and a category that isn't text is blank.
+    """
+
+    client = DownloadClientRecord.model_validate(
+        {
+            "enable": "false",
+            "priority": "high",
+            "fields": [
+                "junk",
+                {"name": "tvCategory", "value": "tv-sonarr"},
+                {"name": "tvImportedCategory", "value": 7},
+            ],
+        },
+    )
+
+    assert client.enable is False
+    assert client.priority == 50
+    assert client.field_value("tvCategory") == "tv-sonarr"
+    assert client.field_value("tvImportedCategory") is None
+    assert DownloadClientRecord.model_validate({"enable": None}).enable is False
