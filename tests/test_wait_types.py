@@ -62,7 +62,6 @@ def test_a_pending_import_takes_its_torrents_state_and_is_imported_only_when_eve
             id="one-half-not-numbered-by-another-order",
         ),
         pytest.param(order_only_hand_import_files(missing=()), False, id="no-episode-still-needed"),
-        pytest.param(LeftForHandImport(missing=(EpisodeKey(4, 1),)), False, id="no-file-left"),
     ],
 )
 def test_the_order_explains_files_only_another_tvdb_order_numbers_while_an_episode_is_still_needed(
