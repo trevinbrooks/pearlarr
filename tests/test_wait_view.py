@@ -146,7 +146,7 @@ class TestWhatEachSnapshotSends:
         recording = install_recording_hub()
         view = _view(WaitKind.BLOCKING)
         first = _first_snapshot(FRIEREN, BOCCHI)
-        poll = WaitSnapshot((FRIEREN.downloading(), BOCCHI.downloading()), elapsed_s=0.8)
+        poll = WaitSnapshot((FRIEREN.downloading(), BOCCHI.downloading()))
 
         view.update(first)
         view.update(poll)
