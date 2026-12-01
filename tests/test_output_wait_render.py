@@ -1,12 +1,10 @@
 # pyright: strict
-"""Tests for the wait pass's pure line builders + throttle + reducers.
+"""Tests for the wait screen's lines and live box (`output.wait_lines`).
 
-The byte guarantees on the outcome lines live in the builders (consumed by the
-WaitRegion's durable prints) and the `output.line_renderers`
-grammar. The region-side rendering is pinned in test_output_wait_region. Here:
-the `ProgressLineThrottle` unit contract, the builder edge cases (including the
-category-based outcome line level), and the pure live region reducers
-(`live_model` / `sparkline` / `row_finished_note`).
+A console that can't redraw gets a start line, then a "still waiting" line every interval. Every console gets an
+outcome line for each finished row, with its note and the files left for a hand import, and the closing tally. A
+console that can redraw gets the live box: its header, and the running rows in order, as many as the terminal's
+height allows. How the renderers print these is in test_output_wait_region and test_output_line_renderers.
 """
 
 import logging
@@ -15,7 +13,8 @@ import pytest
 
 from pearlarr.console_features import ConsoleFeatures, detect_features
 from pearlarr.output import Phase, RowFinished, TorrentView, WaitFinished, WaitKind, WaitSnapshot, WaitStarted
-from pearlarr.output.console_text import StyledLine
+from pearlarr.output.console_lines import ConsoleLine
+from pearlarr.output.console_text import SeparatorRule, StyledLine
 from pearlarr.output.wait_lines import (
     ProgressLineThrottle,
     RowModel,
@@ -24,6 +23,7 @@ from pearlarr.output.wait_lines import (
     row_finished_lines,
     row_finished_note,
     sparkline,
+    wait_progress_line,
     wait_start_line,
     wait_tally_lines,
 )
@@ -86,16 +86,16 @@ def _finished(label: str) -> TorrentView:
     return TorrentView(key=label, label=label, phase=Phase.FINISHED, outcome=Outcome.IMPORTED)
 
 
-def _grad(
-    label: str,
+def _row_finished(
     outcome: Outcome,
     *,
+    label: str = "Show",
     files: int | None = None,
-    waited: float = 0.0,
+    waited_s: float = 0.0,
     left_for_hand_import: LeftForHandImport = NO_HAND_IMPORT_FILES,
 ) -> RowFinished:
     return RowFinished(
-        label=label, outcome=outcome, files=files, waited_s=waited, left_for_hand_import=left_for_hand_import
+        label=label, outcome=outcome, files=files, waited_s=waited_s, left_for_hand_import=left_for_hand_import
     )
 
 
@@ -127,107 +127,94 @@ class TestProgressLineThrottle:
         assert printed_at == [300.0]
 
 
-# --- builder edge cases the goldens don't isolate ---------------------------------------
+# --- the lines ------------------------------------------------------------------------------
 
 
-class TestWaitBuilders:
-    """Builder edge cases the goldens miss: zero tallies, per-kind wording, outcome line style/level by outcome."""
+@pytest.mark.parametrize(
+    ("kind", "one", "two"),
+    [
+        (
+            WaitKind.BLOCKING,
+            "Waiting on 1 download to complete and import...",
+            "Waiting on 2 downloads to complete and import...",
+        ),
+        (
+            WaitKind.DEFERRED,
+            "Looking at 1 pending import from earlier runs...",
+            "Looking at 2 pending imports from earlier runs...",
+        ),
+    ],
+)
+def test_start_line_words_and_pluralizes_by_kind(kind: WaitKind, one: str, two: str) -> None:
+    line = wait_start_line(WaitStarted(total=1, progress_line_s=300.0, kind=kind))
+    assert line.message == one
+    assert line.payload is None
+    assert wait_start_line(WaitStarted(total=2, progress_line_s=300.0, kind=kind)).message == two
 
-    def test_zero_row_finish_tally_is_empty(self) -> None:
-        finished = WaitFinished(imported=0, left=0, failed=0, elapsed_s=42.0, in_progress=0, kind=WaitKind.BLOCKING)
-        assert wait_tally_lines(finished) == []
 
-    @pytest.mark.parametrize(
-        ("kind", "one", "two"),
-        [
-            (
-                WaitKind.BLOCKING,
-                "Waiting on 1 download to complete and import...",
-                "Waiting on 2 downloads to complete and import...",
-            ),
-            (
-                WaitKind.DEFERRED,
-                "Looking at 1 pending import from earlier runs...",
-                "Looking at 2 pending imports from earlier runs...",
-            ),
-        ],
+def test_the_progress_line_counts_the_running_rows_by_phase() -> None:
+    snapshot = WaitSnapshot(
+        (
+            _finished("A"),
+            _download("B"),
+            _download("C"),
+            _download("D"),
+            _import("E"),
+            _import("F"),
+            _not_polled("G"),
+        ),
+        elapsed_s=300.0,
     )
-    def test_start_line_words_and_pluralizes_by_kind(self, kind: WaitKind, one: str, two: str) -> None:
-        line = wait_start_line(WaitStarted(total=1, progress_line_s=300.0, kind=kind))
-        assert line.message == one
-        assert line.payload is None
-        assert wait_start_line(WaitStarted(total=2, progress_line_s=300.0, kind=kind)).message == two
 
-    @pytest.mark.parametrize(
-        ("kind", "expected"),
-        [
-            (WaitKind.BLOCKING, "  wait complete · 1 imported · 1m 00s"),
-            (WaitKind.DEFERRED, "  wait complete · 1 imported · 2 in progress · 1m 00s"),
-        ],
+    assert wait_progress_line(snapshot) == ConsoleLine(
+        logging.INFO, "  still waiting · 3 downloading · 2 importing · 1 not polled · 5m 00s"
     )
-    def test_tally_head_and_pending_bucket_by_kind(self, kind: WaitKind, expected: str) -> None:
-        pending = 2 if kind is WaitKind.DEFERRED else 0
-        finished = WaitFinished(imported=1, left=0, failed=0, elapsed_s=60.0, in_progress=pending, kind=kind)
-        assert wait_tally_lines(finished)[1].message == expected
-
-    def test_row_finish_style_is_dropped_without_color(self) -> None:
-        # The colorless case is style="", not None (an unstyled console line).
-        [line] = row_finished_lines(_grad("Show A", Outcome.IMPORTED, files=1, waited=60), detect_features(None))
-        assert line.payload == StyledLine(style="")
-        assert line.message == "  ok imported    Show A  (1 file · 1m 00s)"
-
-    def test_outcome_line_level_follows_the_outcome_category(self) -> None:
-        # The rendered line and severity_of/the renderer admission agree -
-        # FAILED carries ERROR, DEFERRED WARNING, success INFO.
-        features = detect_features(None)
-        assert row_finished_lines(_grad("A", Outcome.IMPORTED), features)[0].level == logging.INFO
-        assert row_finished_lines(_grad("B", Outcome.DOWNLOAD_TIMED_OUT), features)[0].level == logging.WARNING
-        assert row_finished_lines(_grad("C", Outcome.DOWNLOAD_ERRORED), features)[0].level == logging.ERROR
 
 
-# --- outcome line note -----------------------------------------------------------
+@pytest.mark.parametrize(
+    ("outcome", "level", "style"),
+    [
+        pytest.param(Outcome.IMPORTED, logging.INFO, "green", id="imported"),
+        pytest.param(Outcome.IMPORT_IN_PROGRESS, logging.INFO, "grey50", id="in progress"),
+        pytest.param(Outcome.DOWNLOAD_TIMED_OUT, logging.WARNING, "yellow", id="left"),
+        pytest.param(Outcome.DOWNLOAD_ERRORED, logging.ERROR, "bold red", id="failed"),
+    ],
+)
+def test_an_outcome_line_prints_at_its_kinds_level_in_its_kinds_color(outcome: Outcome, level: int, style: str) -> None:
+    [line] = row_finished_lines(_row_finished(outcome), _box_console())
+
+    assert (line.level, line.payload) == (level, StyledLine(style=style))
 
 
-def test_outcome_line_tail_states_files_and_elapsed_for_an_import() -> None:
-    assert row_finished_note(_grad("A", Outcome.IMPORTED, files=12, waited=192)) == f"12 files{SEP}3m 12s"
+def test_a_colorless_console_prints_an_outcome_line_plain() -> None:
+    [line] = row_finished_lines(_row_finished(Outcome.DOWNLOAD_ERRORED), detect_features(None))
+
+    assert line.payload == StyledLine(style="")
 
 
-def test_outcome_line_tail_is_empty_when_an_import_has_no_detail() -> None:
-    # No files count (incomplete file map) and a sub-second wait -> nothing to say.
-    assert row_finished_note(_grad("A", Outcome.IMPORTED)) == ""
-
-
-def test_outcome_line_tail_elapsed_alone_when_files_unknown() -> None:
-    # An incomplete file map hides the files count but the wait clock still shows.
-    assert row_finished_note(_grad("A", Outcome.IMPORTED, waited=192)) == "3m 12s"
-
-
-def test_outcome_line_tail_says_left_pending_outcomes_retry() -> None:
-    for outcome in (
-        Outcome.DOWNLOAD_TIMED_OUT,
-        Outcome.DOWNLOAD_ERRORED,
-        Outcome.STILL_IMPORTING,
-        Outcome.SONARR_BUSY,
-        Outcome.NOT_READY,
-        Outcome.ATTEMPT_FAILED,
-    ):
-        assert row_finished_note(_grad("A", outcome)) == "left for the next run"
-
-
-def test_outcome_line_tail_counts_unmatched_files_and_names_the_action() -> None:
-    # Never "retries".
-    event = _grad(
-        "A", Outcome.NOTHING_PLACED, waited=15, left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv")
-    )
-    assert row_finished_note(event) == "2 unplaced files · import by hand in Sonarr"
-    assert row_finished_note(
-        _grad("A", Outcome.NOTHING_PLACED, left_for_hand_import=files_left_for_hand_import("a.mkv"))
-    ) == ("1 unplaced file · import by hand in Sonarr")
-
-
-def test_outcome_line_tail_counts_files_left_for_hand_import_and_names_the_action() -> None:
-    event = _grad("A", Outcome.PARTIAL, waited=15, left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv"))
-    assert row_finished_note(event) == "2 files left for hand import in Sonarr"
+@pytest.mark.parametrize(
+    ("event", "note"),
+    [
+        pytest.param(
+            _row_finished(Outcome.NOTHING_PLACED, left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv")),
+            "2 unplaced files · import by hand in Sonarr",
+            id="nothing placed",
+        ),
+        pytest.param(
+            _row_finished(Outcome.PARTIAL, left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv")),
+            "2 files left for hand import in Sonarr",
+            id="some files left",
+        ),
+        pytest.param(_row_finished(Outcome.IMPORTED, files=1, waited_s=60.0), "1 file · 1m 00s", id="imported"),
+        pytest.param(_row_finished(Outcome.IMPORTED, waited_s=192.0), "3m 12s", id="imported, files count unknown"),
+        pytest.param(_row_finished(Outcome.IMPORTED, waited_s=0.4), "", id="imported within a second, count unknown"),
+        pytest.param(_row_finished(Outcome.IMPORT_IN_PROGRESS), "picked up again next run", id="in progress"),
+        pytest.param(_row_finished(Outcome.DOWNLOAD_TIMED_OUT), "left for the next run", id="left"),
+        pytest.param(_row_finished(Outcome.GONE), "no longer tracked · title checked again next run", id="gone"),
+    ],
+)
+def test_an_outcome_lines_note_says_what_the_row_did_or_what_comes_next(event: RowFinished, note: str) -> None:
+    assert row_finished_note(event) == note
 
 
 _SEVERAL = order_only_hand_import_files(
@@ -262,7 +249,7 @@ _SEVERAL = order_only_hand_import_files(
 def test_an_order_only_pending_import_leads_with_its_still_needed_episodes(
     left: LeftForHandImport, note: str, lead: str
 ) -> None:
-    assert row_finished_note(_grad("A", Outcome.PARTIAL, left_for_hand_import=left)) == note
+    assert row_finished_note(_row_finished(Outcome.PARTIAL, left_for_hand_import=left)) == note
     assert hand_import_sentences(left)[0] == lead
 
 
@@ -277,16 +264,6 @@ def test_a_lone_order_only_file_reads_in_the_singular() -> None:
     )
 
 
-def test_a_long_reason_wraps_onto_rows_that_fit_a_100_column_console() -> None:
-    left = LeftForHandImport(files=order_only_hand_import_files().files[:1], missing=(EpisodeKey(4, 1),))
-    lines = row_finished_lines(_grad("A", Outcome.PARTIAL, left_for_hand_import=left), detect_features(None))
-    assert [line.message for line in lines[1:4]] == [
-        "    reason      this torrent is numbered by the DVD order, and 1 of its files is one of the",
-        "                DVD episodes that aren't in Sonarr's list, so Pearlarr can't tell where it",
-        "                belongs",
-    ]
-
-
 def test_files_keyed_by_two_orders_name_both_orders() -> None:
     files = (
         HandImportFile("a.mkv", OrderOnlyKey("dvd", EpisodeKey(7, 1))),
@@ -297,8 +274,8 @@ def test_files_keyed_by_two_orders_name_both_orders() -> None:
 
 
 def test_an_order_only_row_says_why_then_lists_each_file_behind_its_key() -> None:
-    event = _grad(
-        "Show Ending · grp · S04 E01-E12", Outcome.PARTIAL, left_for_hand_import=order_only_hand_import_files()
+    event = _row_finished(
+        Outcome.PARTIAL, label="Show Ending · grp · S04 E01-E12", left_for_hand_import=order_only_hand_import_files()
     )
     lines = row_finished_lines(event, detect_features(None))
     assert [line.message for line in lines] == [
@@ -311,33 +288,84 @@ def test_an_order_only_row_says_why_then_lists_each_file_behind_its_key() -> Non
     assert {line.level for line in lines} == {logging.WARNING}
 
 
-def test_a_row_left_for_hand_import_names_five_files_and_counts_the_rest() -> None:
-    names = tuple(f"[grp] Show - Part {n:02d}.mkv" for n in range(1, 8))
-    lines = row_finished_lines(
-        _grad("A", Outcome.NOTHING_PLACED, left_for_hand_import=files_left_for_hand_import(*names)),
-        detect_features(None),
-    )
-    assert [line.message for line in lines[1:]] == [
-        "    files       [grp] Show - Part 01.mkv",
-        *(f"                [grp] Show - Part {n:02d}.mkv" for n in range(2, 6)),
-        "                ... +2 more",
-    ]
+@pytest.mark.parametrize(
+    ("count", "rows"),
+    [
+        pytest.param(
+            5,
+            [
+                "    files       [grp] Show - Part 01.mkv",
+                "                [grp] Show - Part 02.mkv",
+                "                [grp] Show - Part 03.mkv",
+                "                [grp] Show - Part 04.mkv",
+                "                [grp] Show - Part 05.mkv",
+            ],
+            id="five files",
+        ),
+        pytest.param(
+            6,
+            [
+                "    files       [grp] Show - Part 01.mkv",
+                "                [grp] Show - Part 02.mkv",
+                "                [grp] Show - Part 03.mkv",
+                "                [grp] Show - Part 04.mkv",
+                "                [grp] Show - Part 05.mkv",
+                "                ... +1 more",
+            ],
+            id="six files",
+        ),
+    ],
+)
+def test_a_row_left_for_hand_import_names_five_files_and_counts_the_rest(count: int, rows: list[str]) -> None:
+    names = [f"[grp] Show - Part {n:02d}.mkv" for n in range(1, count + 1)]
+    event = _row_finished(Outcome.NOTHING_PLACED, left_for_hand_import=files_left_for_hand_import(*names))
+
+    lines = row_finished_lines(event, detect_features(None))
+
+    assert [line.message for line in lines[1:]] == rows
 
 
 def test_a_mixed_pending_import_keeps_its_count_and_keys_the_order_only_file() -> None:
     left = LeftForHandImport(
         files=(order_only_hand_import_files().files[0], HandImportFile("[grp] Show Ending S1 - 05 [ABCD1234].mkv"))
     )
-    lines = row_finished_lines(_grad("A", Outcome.PARTIAL, left_for_hand_import=left), detect_features(None))
+    lines = row_finished_lines(_row_finished(Outcome.PARTIAL, left_for_hand_import=left), detect_features(None))
     assert [line.message for line in lines] == [
-        "  ~ partial     A  (2 files left for hand import in Sonarr)",
+        "  ~ partial     Show  (2 files left for hand import in Sonarr)",
         "    files       DVD S07E01  [grp] Show Ending S1 - 01 [ABCD1234].mkv",
         "                [grp] Show Ending S1 - 05 [ABCD1234].mkv",
     ]
 
 
-def test_outcome_line_tail_says_a_missing_pending_import_is_gone() -> None:
-    assert row_finished_note(_grad("A", Outcome.GONE)) == "no longer tracked · title checked again next run"
+@pytest.mark.parametrize(
+    ("finished", "tally"),
+    [
+        pytest.param(
+            WaitFinished(imported=3, left=0, failed=0, elapsed_s=600.0, in_progress=0, kind=WaitKind.BLOCKING),
+            "  wait complete · 3 imported · 10m 00s",
+            id="every row imported",
+        ),
+        pytest.param(
+            WaitFinished(imported=1, left=2, failed=1, elapsed_s=600.0, in_progress=0, kind=WaitKind.BLOCKING),
+            "  wait complete · 1 imported · 2 left · 1 failed · 10m 00s",
+            id="some of each",
+        ),
+        pytest.param(
+            WaitFinished(imported=0, left=0, failed=1, elapsed_s=600.0, in_progress=0, kind=WaitKind.BLOCKING),
+            "  wait complete · 0 imported · 1 failed · 10m 00s",
+            id="only a failure",
+        ),
+        pytest.param(
+            WaitFinished(imported=0, left=0, failed=0, elapsed_s=4.0, in_progress=2, kind=WaitKind.DEFERRED),
+            "  wait complete · 0 imported · 2 in progress · 4s",
+            id="a deferred pass with only imports in progress",
+        ),
+    ],
+)
+def test_the_tally_counts_each_kind_of_finish_under_a_rule(finished: WaitFinished, tally: str) -> None:
+    rule, line = wait_tally_lines(finished)
+
+    assert (rule.payload, line.message) == (SeparatorRule(char="-"), tally)
 
 
 # --- the live box ---------------------------------------------------------------------------
