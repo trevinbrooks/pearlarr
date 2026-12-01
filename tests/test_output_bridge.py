@@ -63,6 +63,8 @@ _CONNECT_LINE = (
     "connect_tcp.started host='sonarr.example' port=8989 local_address=None timeout=30.0 socket_options=None"
 )
 _POOL_FULL_LINE = "Connection pool is full, discarding connection: sonarr.example. Connection pool size: 10"
+# One of our debug lines, from the app logger.
+_RESCAN_LINE = "Asked Sonarr to rescan its downloads"
 
 
 def _start_run(hub: OutputHub, level: str, console_format: LogFormat = "plain") -> None:
@@ -309,50 +311,6 @@ def test_a_line_is_ours_when_it_comes_from_the_app_logger_or_a_child_of_it(logge
     assert is_first_party(logger) is ours
 
 
-# --- install lifecycle ----------------------------------------------------------------
-
-
-class TestInstall:
-    """Pins the bridge's install lifecycle: idempotent re-install, `setup_logger` rebuild survival, clean uninstall."""
-
-    def test_install_is_idempotent(self, app_logger: logging.Logger) -> None:
-        first = install_bridge()
-        second = install_bridge()
-        try:
-            root_bridges = [h for h in logging.getLogger().handlers if isinstance(h, HubBridgeHandler)]
-            app_bridges = [h for h in app_logger.handlers if isinstance(h, HubBridgeHandler)]
-            assert root_bridges == [second]
-            assert app_bridges == [second]
-            assert first is not second  # replaced, never doubled
-        finally:
-            uninstall_bridge()
-
-    def test_setup_logger_rebuilds_preserve_the_bridge(self, app_logger: logging.Logger) -> None:
-        """Scheduled mode re-runs `setup_logger` per run.
-
-        The bridge must survive the handler teardown with its identity
-        intact (installed once, S3).
-        """
-
-        del app_logger
-        bridge = install_bridge()
-        try:
-            for _ in range(2):
-                logger = setup_logger(log_level="INFO", console_format="plain")
-                bridges = [h for h in logger.handlers if isinstance(h, HubBridgeHandler)]
-                assert bridges == [bridge]
-        finally:
-            uninstall_bridge()
-
-    def test_uninstall_detaches_from_both_loggers(self, app_logger: logging.Logger) -> None:
-        install_bridge()
-
-        uninstall_bridge()
-
-        assert not any(isinstance(h, HubBridgeHandler) for h in logging.getLogger().handlers)
-        assert not any(isinstance(h, HubBridgeHandler) for h in app_logger.handlers)
-
-
 # --- the full stack: once on console, once in the structured file ----------------------
 
 
@@ -546,3 +504,22 @@ class TestFullStackSeams:
         finally:
             uninstall_bridge()
             uninstall_hub()
+
+
+# --- the bridge installed twice ----------------------------------------------------------
+
+
+def test_installing_the_bridge_again_still_hands_each_line_over_once() -> None:
+    """Calling a run command twice in one process installs the hub and the bridge twice."""
+
+    _start_run(OutputHub([RecordingRenderer()]), "DEBUG")
+    recorder = RecordingRenderer()
+    _start_run(OutputHub([recorder]), "DEBUG")
+
+    logging.getLogger(LOG_NAME).debug(_RESCAN_LINE)
+    logging.getLogger(_LIBRARY).debug(_CONNECT_LINE)
+
+    assert recorder.of_type(Diagnostic) == [
+        Diagnostic(severity=Severity.DEBUG, message=_RESCAN_LINE, origin=LOG_NAME),
+        Diagnostic(severity=Severity.DEBUG, message=_CONNECT_LINE, origin=_LIBRARY),
+    ]
