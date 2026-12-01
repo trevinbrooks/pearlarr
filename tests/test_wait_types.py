@@ -19,36 +19,6 @@ from pearlarr.wait_types import (
 from .builders import HALVES, order_only_hand_import_files
 
 
-class TestPendingImportStateAndAttemptResult:
-    """The shared carried-over status vocabulary + the attempt result value object."""
-
-    @pytest.mark.parametrize(
-        ("left", "explained"),
-        [
-            pytest.param(order_only_hand_import_files(), True, id="both keyed, an episode missing"),
-            pytest.param(
-                order_only_hand_import_files(missing=(), untrusted=(EpisodeKey(4, 1),)),
-                True,
-                id="both keyed, an episode holding another file",
-            ),
-            pytest.param(
-                LeftForHandImport(
-                    files=(order_only_hand_import_files().files[0], HandImportFile(HALVES[1])),
-                    missing=(EpisodeKey(4, 1),),
-                ),
-                False,
-                id="one of two keyed",
-            ),
-            pytest.param(order_only_hand_import_files(missing=()), False, id="no unfilled episode to name"),
-            pytest.param(LeftForHandImport(missing=(EpisodeKey(4, 1),)), False, id="no file"),
-        ],
-    )
-    def test_the_order_explains_only_files_with_order_only_keys_and_a_needed_episode(
-        self, left: LeftForHandImport, explained: bool
-    ) -> None:
-        assert left.explained_by_order is explained
-
-
 @pytest.mark.parametrize(
     ("status", "all_done", "state"),
     [
@@ -64,6 +34,33 @@ def test_a_pending_import_takes_its_torrents_state_and_is_imported_only_when_eve
     status: TorrentStatus | None, all_done: bool, state: PendingImportState
 ) -> None:
     assert classify_pending_import(status, all_done) is state
+
+
+@pytest.mark.parametrize(
+    ("left", "explained"),
+    [
+        pytest.param(order_only_hand_import_files(), True, id="dvd-order-halves-and-an-episode-missing"),
+        pytest.param(
+            order_only_hand_import_files(missing=(), untrusted=(EpisodeKey(4, 1),)),
+            True,
+            id="dvd-order-halves-and-an-episode-holding-another-groups-file",
+        ),
+        pytest.param(
+            LeftForHandImport(
+                files=(order_only_hand_import_files().files[0], HandImportFile(HALVES[1])),
+                missing=(EpisodeKey(4, 1),),
+            ),
+            False,
+            id="one-half-not-numbered-by-another-order",
+        ),
+        pytest.param(order_only_hand_import_files(missing=()), False, id="no-episode-still-needed"),
+        pytest.param(LeftForHandImport(missing=(EpisodeKey(4, 1),)), False, id="no-file-left"),
+    ],
+)
+def test_the_order_explains_files_only_another_tvdb_order_numbers_while_an_episode_is_still_needed(
+    left: LeftForHandImport, explained: bool
+) -> None:
+    assert left.explained_by_order is explained
 
 
 class TestSanitizeTorrentDownloadProgress:
