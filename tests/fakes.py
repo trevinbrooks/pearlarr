@@ -8,7 +8,7 @@ import io
 import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import cast, final, override
 
@@ -42,12 +42,29 @@ from pearlarr.arr_strategy import ArrStrategy
 from pearlarr.clock import Clock
 from pearlarr.mappings import TitleMapping
 from pearlarr.output import (
+    BootStepFinished,
+    BootStepProgressed,
+    BootStepSlow,
+    BootStepStarted,
     Diagnostic,
     Event,
+    GrabAction,
+    GrabFailed,
     OutputHub,
+    ReleaseSkipped,
     Renderer,
     RichRenderer,
+    RowFinished,
+    ScopeClosed,
+    ScopeId,
+    ScopeOpened,
     Severity,
+    TitleDetail,
+    TitleHeader,
+    TitleRow,
+    WaitFinished,
+    WaitProgress,
+    WaitStarted,
     install_hub,
 )
 from pearlarr.pending_import import PendingImport
@@ -182,6 +199,41 @@ def install_recording_hub() -> RecordingHub:
     recording = RecordingHub()
     install_hub(recording.hub)
     return recording
+
+
+def numbered_scopes(events: Iterable[Event]) -> list[Event]:
+    """`events` with their scopes numbered from 1 in the order each first appears.
+
+    Scope serials are minted process-wide, so a test's first scope is serial 1 only in a fresh process.
+    """
+
+    numbers: dict[ScopeId, ScopeId] = {}
+
+    def renumber(event: Event) -> Event:
+        match event:
+            case (
+                ScopeOpened(scope=ScopeId() as scope)
+                | ScopeClosed(scope=ScopeId() as scope)
+                | BootStepStarted(scope=ScopeId() as scope)
+                | BootStepProgressed(scope=ScopeId() as scope)
+                | BootStepSlow(scope=ScopeId() as scope)
+                | BootStepFinished(scope=ScopeId() as scope)
+                | TitleHeader(scope=ScopeId() as scope)
+                | TitleDetail(scope=ScopeId() as scope)
+                | TitleRow(scope=ScopeId() as scope)
+                | ReleaseSkipped(scope=ScopeId() as scope)
+                | GrabFailed(scope=ScopeId() as scope)
+                | GrabAction(scope=ScopeId() as scope)
+                | WaitStarted(scope=ScopeId() as scope)
+                | WaitProgress(scope=ScopeId() as scope)
+                | RowFinished(scope=ScopeId() as scope)
+                | WaitFinished(scope=ScopeId() as scope)
+            ):
+                return replace(event, scope=numbers.setdefault(scope, ScopeId(scope.kind, len(numbers) + 1)))
+            case _:
+                return event
+
+    return [renumber(event) for event in events]
 
 
 def bind_arr_http(url: str = "http://arr.test") -> tuple[ArrHttp, RecordingHub]:
