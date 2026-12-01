@@ -1,16 +1,11 @@
 # pyright: strict
-"""Tests for `TorrentService` (the add path and the cross-seed marks) and the `QbitConnectionError` mapping.
+"""Tests for the torrent service: a release's torrent found in qBittorrent, or added to it.
 
-`TorrentService.add` asks qBittorrent for the hash, then runs the tracker parser and `_add_to_qbit`.
-These tests monkeypatch the tracker parsers (the HTML/feed scrapers, covered in
-`test_torrent_parsers`) so each test drives only the qbit side, against a typed
-recording fake qBittorrent client built inline here. `qbittorrentapi.Client` is
-a concrete SDK class with no Protocol interface, so the fake is cast to it at the one
-injection boundary (the sanctioned leaf-client hatch).
+A run first marks each of a title's releases whose exact files another torrent in the arr's categories already has, a
+cross-seed. A grab then asks qBittorrent for the release's torrent, the cross-seed when the release is marked. Only
+when qBittorrent doesn't have it does the grab read the release's tracker for a link and add that.
 
-The `QbitConnectionError` mapping itself lives in `ArrRunDeps.build` (where the
-login happens), so that one path is exercised through `build` with the qbit
-`Client` swapped for one whose `auth_log_in` raises.
+qBittorrent is `_Qbit`, a fake of the SDK client the service is given. The trackers answer over respx.
 """
 
 import logging
@@ -26,22 +21,14 @@ import respx
 from qbittorrentapi.torrents import TorrentsAddedMetadata
 from seadex import Tracker
 
-import pearlarr.torrent_service as torrents
 from pearlarr.arr_categories import ArrCategoryResolver, CategorySources
-from pearlarr.arr_run_services import ArrRunDeps, ArrRunServices, QbitConnectionError
+from pearlarr.arr_run_services import ArrRunServices
 from pearlarr.arr_run_state import ArrRunState
-from pearlarr.boot_flow import BootFlow
 from pearlarr.config import Arr, ArrSettings
 from pearlarr.output import Severity
 from pearlarr.releases import GroupReleases, Release
-from pearlarr.torrent_service import (
-    GRAB_FAILURES,
-    PARSEABLE_TRACKERS,
-    AddStatus,
-    TorrentAddError,
-    TorrentService,
-)
-from pearlarr.tracker_links import TrackerPageError
+from pearlarr.torrent_service import AddResult, AddStatus, TorrentAddError, TorrentService
+from pearlarr.tracker_links import ANIMETOSHO_FEED_URL, TrackerPageError
 from pearlarr.wait_types import ImportWaitMode
 
 from .builders import (
@@ -50,27 +37,28 @@ from .builders import (
     make_config,
     make_entry_record,
     make_release,
-    make_resolver,
     make_run_deps,
     make_torrent_record,
     sonarr_client_fields,
 )
 from .fakes import bind_arr_http, diagnostic_messages, install_recording_hub
+from .http_mock import nyaa_disposition, nyaa_lacks_torrents, serve_named_nyaa_torrents, serve_nyaa_torrents
 
 _HASH = "a" * 40
-_PARSED_URL = "magnet:?xt=urn:btih:DEAD"
-_SOURCE_TITLE = "Scraped Source Title"
+"""SeaDex's hash for the release a test adds."""
 _GRAB = "anime"
 _POST = "anime-done"
+_TAGS = ["seadex"]
 
 
 @dataclass(frozen=True)
-class _TorrInfo:
-    """A `torrents_info` row: the fields the add path and the cross-seed look read."""
+class _Torrent:
+    """A torrent as qBittorrent lists it, with the fields the service reads."""
 
     hash: str
     name: str
-    added_on: object = None
+    added_on: object = 1_700_000_000
+    """Epoch seconds. Typed loosely for the readings that are no time."""
     category: str = _GRAB
     total_size: int = 0
     state: str = "downloading"
@@ -82,8 +70,8 @@ class _TorrInfo:
 
 
 @dataclass(frozen=True)
-class _TorrFile:
-    """A `torrents_files` row: the file's path inside the torrent, its size, and its priority (0 is not downloaded)."""
+class _File:
+    """A file as qBittorrent lists it in a torrent: its path inside the torrent, its size, and its priority."""
 
     name: str
     size: int
@@ -91,61 +79,50 @@ class _TorrFile:
 
 
 @dataclass(frozen=True)
-class _AddCall:
-    """One recorded `torrents_add` invocation (the request shape)."""
+class _Add:
+    """One add qBittorrent was asked for."""
 
-    urls: str
+    link: str
     category: str | None
     tags: list[str] | None
 
 
-class _FakeQbit:
-    """A typed recording fake of `qbittorrentapi.Client`.
+class _Qbit:
+    """A fake of qBittorrent's client, holding `torrents`.
 
-    Models qBittorrent's dedup-by-hash: `torrents_info` reports whichever hashes
-    are `present` or in `rows`, and lists a category's `rows` (`list_error` fails the list). `torrents_add`
-    records its call and (optionally) registers a hash->name as now-present, so the post-add name read-back finds it.
-    It answers `add_result`, or raises it when it is an error.
-    `torrents_files` answers each torrent's `files`, raising a scripted error, or 404 for a torrent with none.
+    Asked for a hash it answers that torrent. Asked for a category it lists the torrents in it, or raises
+    `list_error`. A torrent's file list is `files[hash]`, raised when that is an error, and a torrent with none
+    answers 404 as one that has left does. An add is kept in `added` and answered with `add_answer`, raised when
+    that is an error. `listed_once_added` is a torrent qBittorrent lists as soon as it has taken an add.
     """
 
     def __init__(
         self,
         *,
-        present: dict[str, str] | None = None,
-        rows: tuple[_TorrInfo, ...] = (),
-        files: Mapping[str, list[_TorrFile] | Exception] | None = None,
+        torrents: tuple[_Torrent, ...] = (),
+        files: Mapping[str, list[_File] | Exception] | None = None,
         list_error: Exception | None = None,
-        register_on_add: tuple[str, str] | None = None,
-        add_result: str | TorrentsAddedMetadata | Exception = "Ok.",
-        added_on: object = None,
+        add_answer: str | TorrentsAddedMetadata | Exception = "Ok.",
+        listed_once_added: _Torrent | None = None,
     ) -> None:
-        self._rows = {h: _TorrInfo(h, n, added_on) for h, n in (present or {}).items()} | {r.hash: r for r in rows}
+        self._torrents = {torrent.hash: torrent for torrent in torrents}
         self._files = files or {}
         self._list_error = list_error
-        self._added_on = added_on
-        self._register_on_add = register_on_add
-        self._add_result = add_result
-        self.add_calls: list[_AddCall] = []
-        self.info_queries: list[str] = []
+        self._add_answer = add_answer
+        self._listed_once_added = listed_once_added
+        self.added: list[_Add] = []
         self.category_lists: list[str] = []
         self.files_reads: list[str] = []
 
-    def torrents_info(self, *, torrent_hashes: str = "", category: str | None = None) -> list[_TorrInfo]:
+    def torrents_info(self, *, torrent_hashes: str | None = None, category: str | None = None) -> list[_Torrent]:
         if category is not None:
             self.category_lists.append(category)
             if self._list_error is not None:
                 raise self._list_error
-            return [row for row in self._rows.values() if row.category == category]
-        self.info_queries.append(torrent_hashes)
-        # qBittorrent treats an empty `hashes` filter as "no filter" and returns
-        # every torrent - the footgun the empty-infohash normalization guards against.
-        if not torrent_hashes:
-            return list(self._rows.values())
-        row = self._rows.get(torrent_hashes)
-        return [row] if row is not None else []
+            return [torrent for torrent in self._torrents.values() if torrent.category == category]
+        return [torrent for torrent in self._torrents.values() if torrent.hash == torrent_hashes]
 
-    def torrents_files(self, *, torrent_hash: str) -> list[_TorrFile]:
+    def torrents_files(self, *, torrent_hash: str) -> list[_File]:
         self.files_reads.append(torrent_hash)
         files = self._files.get(torrent_hash, qbittorrentapi.NotFound404Error())
         if isinstance(files, Exception):
@@ -153,379 +130,207 @@ class _FakeQbit:
         return files
 
     def torrents_add(self, *, urls: str, category: str | None, tags: list[str] | None) -> str | TorrentsAddedMetadata:
-        self.add_calls.append(_AddCall(urls=urls, category=category, tags=tags))
-        if isinstance(self._add_result, Exception):
-            raise self._add_result
-        if self._register_on_add is not None:
-            registered_hash, registered_name = self._register_on_add
-            self._rows[registered_hash] = _TorrInfo(registered_hash, registered_name, self._added_on)
-        return self._add_result
+        self.added.append(_Add(urls, category, tags))
+        if isinstance(self._add_answer, Exception):
+            raise self._add_answer
+        if self._listed_once_added is not None:
+            self._torrents[self._listed_once_added.hash] = self._listed_once_added
+        return self._add_answer
 
 
-def _service(
-    qbit: _FakeQbit,
-    *,
-    category: str | None = _GRAB,
-    tags: list[str] | None = None,
-    categories: ArrCategoryResolver | None = None,
-) -> TorrentService:
-    """A `TorrentService` over the fake qbit (cast at the leaf-client boundary).
+def _service(qbit: _Qbit | None, *, categories: ArrCategoryResolver | None = None) -> TorrentService:
+    """The service over `qbit`, adding to `_GRAB` with `_TAGS`, its post-import category `_POST`.
 
-    `category` goes through a fetchless resolver (no transport), so the explicit
-    value passes through to the add exactly as configured. The post-import category is `_POST`.
-    `categories` swaps in a resolver that reads the arr's clients.
+    `categories` swaps in a resolver that reads the arr's download clients.
     """
 
-    config = make_config(sonarr_torrent_category=category, sonarr_post_import_category=_POST)
+    config = make_config(sonarr_torrent_category=_GRAB, sonarr_post_import_category=_POST)
     return TorrentService(
-        qbit=cast("qbittorrentapi.Client", qbit),
+        # The SDK client has no interface to subclass, so the fake is cast where the service takes it.
+        qbit=cast("qbittorrentapi.Client | None", qbit),
         web=httpx.Client(),
         categories=categories or make_categories(config),
-        tags=tags if tags is not None else ["seadex"],
+        tags=_TAGS,
         logger=logging.getLogger("pearlarr.test"),
     )
 
 
-def _patch_nyaa_parser(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drive only the qbit side: the Nyaa parser returns a fixed (url, torrent name)."""
+def _release(tracker: Tracker = Tracker.NYAA, url: str = "https://nyaa.si/view/1") -> Release:
+    """A release on `tracker` at `url`, under SeaDex's hash `_HASH`."""
 
-    def _fixed_nyaa(url: str, client: httpx.Client) -> tuple[str, str]:
-        del url, client
-        return (_PARSED_URL, _SOURCE_TITLE)
-
-    monkeypatch.setattr(torrents, "fetch_nyaa_link", _fixed_nyaa)
+    return make_release(url=url, tracker=tracker, infohash=_HASH)
 
 
-# --- TorrentService.add (qbit path, not a dry run) --------------------------
+_TOSHO_PAGE = "https://animetosho.org/view/cool-anime.1"
+_TOSHO_TORRENT = "https://animetosho.org/storage/torrent/abc/cool-anime.torrent"
+_RUTRACKER_TOPIC = "https://rutracker.org/forum/viewtopic.php?t=1"
 
 
-def test_add_new_torrent_with_hash_prefers_qbit_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A fresh add hands the parsed URL to `torrents_add` and reports the name qBittorrent reads back (which wins over the scraped torrent name)."""
+class TestAddingARelease:
+    """A release qBittorrent doesn't have is added by the link its tracker gives, under the grab category and tags."""
 
-    _patch_nyaa_parser(monkeypatch)
-    qbit = _FakeQbit(register_on_add=(_HASH, "Qbit Reported Name"))
-    service = _service(qbit, category="anime", tags=["seadex"])
-
-    outcome, name, _ = service.add(
-        item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=_HASH), dry_run=False
+    @pytest.mark.parametrize(
+        ("release", "tracker_answers", "link"),
+        [
+            pytest.param(
+                _release(Tracker.NYAA, "https://nyaa.si/view/1"),
+                {
+                    "https://nyaa.si/download/1.torrent": httpx.Response(
+                        200, headers=nyaa_disposition("Cool Anime.torrent")
+                    )
+                },
+                "https://nyaa.si/download/1.torrent",
+                id="nyaa-serves-the-torrent-file",
+            ),
+            pytest.param(
+                _release(Tracker.ANIMETOSHO, _TOSHO_PAGE),
+                {
+                    _TOSHO_PAGE: httpx.Response(200, html='<h2 id="title">Cool Anime</h2>'),
+                    ANIMETOSHO_FEED_URL: httpx.Response(
+                        200, json=[{"link": _TOSHO_PAGE, "torrent_url": _TOSHO_TORRENT}]
+                    ),
+                },
+                _TOSHO_TORRENT,
+                id="animetoshos-feed-names-the-torrent-file",
+            ),
+            pytest.param(
+                _release(Tracker.RUTRACKER, _RUTRACKER_TOPIC),
+                {_RUTRACKER_TOPIC: httpx.Response(200, html='<h1 class="maintitle">Cool Anime</h1>')},
+                f"magnet:?xt=urn%3Abtih%3A{_HASH}&tr=http%3A%2F%2Fbt2.t-ru.org%2Fann%3Fmagnet&dn=Cool+Anime",
+                id="rutracker-gets-a-magnet-of-the-releases-hash",
+            ),
+        ],
     )
+    @respx.mock
+    def test_the_link_its_tracker_gives_goes_to_qbittorrent(
+        self, release: Release, tracker_answers: Mapping[str, httpx.Response], link: str
+    ) -> None:
+        for url, answer in tracker_answers.items():
+            respx.route(url=url).mock(return_value=answer)
+        qbit = _Qbit()
 
-    assert outcome is AddStatus.ADDED
-    assert name == "Qbit Reported Name"
-    assert qbit.add_calls == [_AddCall(urls=_PARSED_URL, category="anime", tags=["seadex"])]
-    # info queried twice: the pre-add dedup scan, then the post-add name read-back.
-    assert qbit.info_queries == [_HASH, _HASH]
+        result = _service(qbit).add(item=release, dry_run=False)
 
+        assert qbit.added == [_Add(link, category=_GRAB, tags=_TAGS)]
+        # Named as its tracker names it, since qBittorrent doesn't list it yet.
+        assert result == AddResult(AddStatus.ADDED, "Cool Anime")
 
-def test_add_already_present_dedups_by_hash(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A hash already in qBittorrent is ALREADY_IN_QBIT with the existing name, and its tracker page is never fetched."""
+    @respx.mock
+    def test_an_add_qbittorrent_lists_at_once_goes_by_qbittorrents_name(self) -> None:
+        # Nyaa names the torrent file for the release's page, and qBittorrent names the torrent by its own metadata.
+        serve_named_nyaa_torrents({1: "[Group] Cool Anime (BD 1080p)"})
+        qbit = _Qbit(listed_once_added=_Torrent(_HASH, "Cool Anime"))
 
-    def _page_gone(url: str, client: httpx.Client) -> tuple[str, str]:
-        del client
-        raise TrackerPageError(f"page gone: {url}")
+        result = _service(qbit).add(item=_release(), dry_run=False)
 
-    monkeypatch.setattr(torrents, "fetch_nyaa_link", _page_gone)
-    qbit = _FakeQbit(present={_HASH: "Existing Name"})
-    service = _service(qbit)
+        assert result.name == "Cool Anime"
 
-    outcome, name, _ = service.add(
-        item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=_HASH), dry_run=False
-    )
-
-    assert outcome is AddStatus.ALREADY_IN_QBIT
-    assert name == "Existing Name"
-    assert qbit.add_calls == []
-
-
-def test_add_hashless_reports_the_scraped_torrent_name(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A hashless torrent skips the dedup/name lookup, so the reported name is the scraped torrent name."""
-
-    _patch_nyaa_parser(monkeypatch)
-    qbit = _FakeQbit()
-    service = _service(qbit)
-
-    outcome, name, _ = service.add(
-        item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=None), dry_run=False
-    )
-
-    assert outcome is AddStatus.ADDED
-    assert name == _SOURCE_TITLE
-    assert qbit.add_calls == [_AddCall(urls=_PARSED_URL, category="anime", tags=["seadex"])]
-    assert qbit.info_queries == []
-
-
-@pytest.mark.parametrize(("raw", "expected"), [("", None), ("   ", None), (_HASH, _HASH), (f"  {_HASH}  ", _HASH)])
-def test_seadex_release_normalizes_infohash(raw: str, expected: str | None) -> None:
-    """`Release` strips its infohash and converts an empty/blank one to None (a real hash is never empty)."""
-
-    assert Release(infohash=raw).infohash == expected
-
-
-def test_add_empty_infohash_is_treated_as_hashless(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An empty-string infohash is grabbed, not falsely deduped against every torrent.
-
-    qBittorrent returns *all* torrents for an empty `hashes` filter, so a bare
-    truthiness dedup would report ALREADY_IN_QBIT against an unrelated torrent.
-    `Release` converts "" -> None at construction, so the dedup lookup is
-    skipped and the release is added.
-    """
-
-    _patch_nyaa_parser(monkeypatch)
-    qbit = _FakeQbit(present={_HASH: "Unrelated Torrent"})
-    service = _service(qbit)
-
-    outcome, name, _ = service.add(
-        item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=""), dry_run=False
-    )
-
-    assert outcome is AddStatus.ADDED
-    assert name == _SOURCE_TITLE
-    assert qbit.info_queries == []  # dedup lookup skipped: "" was normalized to None
-
-
-def test_add_qbit_answers_with_counts_is_added(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An add qBittorrent 5.2 or later took is added: it answers with counts, where older versions answer "Ok."."""
-
-    _patch_nyaa_parser(monkeypatch)
-    # Its answer for a link to a torrent file, which it is still fetching.
-    fetching = TorrentsAddedMetadata(
-        {"added_torrent_ids": [], "failure_count": 0, "pending_count": 1, "success_count": 0}
-    )
-    service = _service(_FakeQbit(add_result=fetching))
-
-    outcome, _, _ = service.add(
-        item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=None), dry_run=False
-    )
-
-    assert outcome is AddStatus.ADDED
-
-
-@pytest.mark.parametrize(
-    ("answer", "shown"),
-    [
-        pytest.param("Fails.", "Fails.", id="before qBittorrent 5.2, the answer Fails."),
-        pytest.param(qbittorrentapi.Conflict409Error("Conflict"), "Conflict", id="from qBittorrent 5.2 on, a 409"),
-    ],
-)
-def test_add_qbit_rejects_add_raises(
-    answer: str | qbittorrentapi.Conflict409Error, shown: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An add qBittorrent turns down is a hard failure."""
-
-    _patch_nyaa_parser(monkeypatch)
-    qbit = _FakeQbit(add_result=answer)
-    service = _service(qbit)
-
-    with pytest.raises(TorrentAddError) as raised:
-        service.add(item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=None), dry_run=False)
-
-    # The message names the release URL and qBittorrent's response (it surfaces
-    # verbatim in the pipeline's containment warning).
-    assert str(raised.value) == f"qBittorrent rejected the torrent from https://nyaa.si/view/1 (response: {shown!r})"
-
-
-def test_add_unparseable_url_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When the tracker parser yields no .torrent link, the add raises before qbit."""
-
-    def _none_animetosho(url: str, client: httpx.Client) -> tuple[str | None, str]:
-        del url, client
-        return (None, "Title")
-
-    monkeypatch.setattr(torrents, "fetch_animetosho_link", _none_animetosho)
-    qbit = _FakeQbit()
-    service = _service(qbit)
-
-    with pytest.raises(TrackerPageError, match="Could not extract a torrent download link from"):
-        service.add(
-            item=Release(url="https://animetosho.org/view/1", tracker=Tracker.ANIMETOSHO, infohash=None),
-            dry_run=False,
+    @respx.mock
+    def test_qbittorrent_answering_with_counts_took_the_add(self) -> None:
+        serve_nyaa_torrents(1)
+        # qBittorrent 5.2's answer for a link to a torrent file it is still fetching. Older versions answer "Ok.".
+        fetching = TorrentsAddedMetadata(
+            {"added_torrent_ids": [], "failure_count": 0, "pending_count": 1, "success_count": 0}
         )
 
-    assert qbit.add_calls == []
+        result = _service(_Qbit(add_answer=fetching)).add(item=_release(), dry_run=False)
 
+        assert result.outcome is AddStatus.ADDED
 
-def _patch_all_parsers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stub all three tracker parsers to a fixed (url, torrent name), so the parseable branch of `add` reaches the qbit path without a real scrape."""
-
-    def _nyaa(url: str, client: httpx.Client) -> tuple[str | None, str]:
-        del url, client
-        return (_PARSED_URL, _SOURCE_TITLE)
-
-    def _animetosho(url: str, client: httpx.Client) -> tuple[str | None, str]:
-        del url, client
-        return (_PARSED_URL, _SOURCE_TITLE)
-
-    def _rutracker(url: str, infohash: str | None, client: httpx.Client) -> tuple[str | None, str]:
-        del url, infohash, client
-        return (_PARSED_URL, _SOURCE_TITLE)
-
-    monkeypatch.setattr(torrents, "fetch_nyaa_link", _nyaa)
-    monkeypatch.setattr(torrents, "fetch_animetosho_link", _animetosho)
-    monkeypatch.setattr(torrents, "fetch_rutracker_link", _rutracker)
-
-
-@pytest.mark.parametrize("tracker", list(Tracker))
-def test_add_raises_iff_tracker_unparseable(tracker: Tracker, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`add` parses exactly the `PARSEABLE_TRACKERS` and raises for every other member.
-
-    The constant derives from the parser table, so this pins the raise
-    behavior rather than a lockstep between two hand-maintained collections.
-    """
-
-    _patch_all_parsers(monkeypatch)
-    service = _service(_FakeQbit())
-
-    if tracker in PARSEABLE_TRACKERS:
-        outcome, _, _ = service.add(item=Release(url="https://example/1", tracker=tracker, infohash=None), dry_run=True)
-        assert outcome is AddStatus.ADDED
-    else:
-        with pytest.raises(ValueError, match="Unable to parse torrent links"):
-            service.add(item=Release(url="https://example/1", tracker=tracker, infohash=None), dry_run=True)
-
-
-def test_grab_failures_covers_every_expected_boundary_error() -> None:
-    """Drift guard: the containment tuple catches each boundary's failure mode.
-
-    The modes are the parse/add raises, an httpx blip (the tracker scrapes and
-    the seadex transport all use httpx), and any qbittorrentapi error.
-    """
-
-    expected = (
-        TrackerPageError("x"),
-        TorrentAddError("x"),
-        httpx.ConnectError("x"),
-        qbittorrentapi.APIConnectionError("x"),
+    @pytest.mark.parametrize(
+        ("answer", "shown"),
+        [
+            pytest.param("Fails.", "Fails.", id="before-qbittorrent-5.2-the-answer-fails"),
+            pytest.param(qbittorrentapi.Conflict409Error("Conflict"), "Conflict", id="from-qbittorrent-5.2-a-409"),
+        ],
     )
-    for exc in expected:
-        assert isinstance(exc, GRAB_FAILURES), f"{type(exc).__name__} not contained"
-    # A ValueError (the unhandled-tracker defensive raise) must NOT be contained.
-    assert not isinstance(ValueError("x"), GRAB_FAILURES)
+    @respx.mock
+    def test_an_add_qbittorrent_turns_down_fails_naming_the_release_and_the_answer(
+        self, answer: str | qbittorrentapi.Conflict409Error, shown: str
+    ) -> None:
+        serve_nyaa_torrents(1)
 
+        with pytest.raises(TorrentAddError) as raised:
+            _service(_Qbit(add_answer=answer)).add(item=_release(), dry_run=False)
 
-# --- QbitConnectionError mapping (ArrRunDeps.build login path) ------------------
-
-
-def test_qbit_login_failure_maps_to_qbit_connection_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A qBittorrent `APIConnectionError` at login is remapped to the operator-facing `QbitConnectionError` by `ArrRunDeps.build`."""
-
-    class _FailingClient:
-        def __init__(self, **kwargs: object) -> None:
-            del kwargs
-
-        def auth_log_in(self) -> None:
-            raise qbittorrentapi.APIConnectionError("login failed")
-
-    monkeypatch.setattr(qbittorrentapi, "Client", _FailingClient)
-
-    config = make_config(host="http://qbit:8080", username="user", password="pass")
-    # Guard: the kwargs must route to the qbittorrent group, else build skips qbit.
-    assert config.qbittorrent.credentials() is not None
-
-    with pytest.raises(QbitConnectionError):
-        ArrRunDeps.build(
-            Arr.SONARR,
-            app_config=config,
-            logger=logging.getLogger("pearlarr.test"),
-            resolver=make_resolver(),
-            web=httpx.Client(),
-            boot=BootFlow(),
+        assert str(raised.value) == (
+            f"qBittorrent rejected the torrent from https://nyaa.si/view/1 (response: {shown!r})"
         )
 
+    @respx.mock
+    def test_a_release_animetoshos_feed_doesnt_list_fails_and_nothing_is_added(self) -> None:
+        respx.get(_TOSHO_PAGE).respond(html='<h2 id="title">Cool Anime</h2>')
+        respx.get(ANIMETOSHO_FEED_URL).respond(json=[])
+        qbit = _Qbit()
 
-@pytest.mark.parametrize(
-    ("added_on", "expected"),
-    [
-        pytest.param(1_726_000_000, datetime.fromtimestamp(1_726_000_000), id="valid-epoch"),
-        pytest.param(1e30, None, id="overflow"),
-        pytest.param(True, None, id="bool"),
-        pytest.param(0, None, id="zero"),
-        pytest.param("2026-01-01", None, id="string"),
-    ],
-)
-def test_add_already_present_reads_the_add_time(
-    monkeypatch: pytest.MonkeyPatch, added_on: object, expected: datetime | None
-) -> None:
-    """A reacquire carries qBittorrent's add time through, converting junk readings to None."""
+        with pytest.raises(TrackerPageError) as raised:
+            _service(qbit).add(item=_release(Tracker.ANIMETOSHO, _TOSHO_PAGE), dry_run=False)
 
-    _patch_nyaa_parser(monkeypatch)
-    qbit = _FakeQbit(present={_HASH: "Existing Name"}, added_on=added_on)
-    service = _service(qbit)
+        assert str(raised.value) == f"Could not extract a torrent download link from {_TOSHO_PAGE}"
+        assert qbit.added == []
 
-    outcome, _, when = service.add(
-        item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=_HASH), dry_run=False
+
+class TestAReleaseQbittorrentHas:
+    """A release whose torrent qBittorrent holds is reported as that torrent, and nothing is added."""
+
+    @pytest.mark.parametrize("dry_run", [pytest.param(False, id="a-run"), pytest.param(True, id="a-dry-run")])
+    @respx.mock
+    def test_it_is_found_by_its_hash_without_its_tracker(self, dry_run: bool) -> None:
+        # Nyaa no longer serves the release, which only an add would need.
+        nyaa_lacks_torrents(1)
+        qbit = _Qbit(torrents=(_Torrent(_HASH, "Cool Anime"),))
+
+        result = _service(qbit).add(item=_release(), dry_run=dry_run)
+
+        assert (result.outcome, result.name) == (AddStatus.ALREADY_IN_QBIT, "Cool Anime")
+        assert qbit.added == []
+
+    @pytest.mark.parametrize(
+        ("added_on", "expected"),
+        [
+            pytest.param(1_726_000_000, datetime.fromtimestamp(1_726_000_000), id="epoch-seconds"),
+            pytest.param(1e30, None, id="too-big-to-be-a-time"),
+            pytest.param(True, None, id="a-bool"),
+            pytest.param(0, None, id="zero"),
+            pytest.param("2026-01-01", None, id="a-string"),
+        ],
     )
+    def test_it_carries_the_time_qbittorrent_added_it(self, added_on: object, expected: datetime | None) -> None:
+        """A reading that is no time is None, never an error."""
 
-    assert outcome is AddStatus.ALREADY_IN_QBIT
-    assert when == expected
+        qbit = _Qbit(torrents=(_Torrent(_HASH, "Cool Anime", added_on=added_on),))
 
+        result = _service(qbit).add(item=_release(), dry_run=False)
 
-def test_a_dry_run_add_with_the_torrent_in_qbit_reports_it_without_fetching(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A dry run checks qBittorrent first too: a torrent it has is ALREADY_IN_QBIT and its page is never fetched."""
+        assert result.added_on == expected
 
-    fetched: list[str] = []
-
-    def _recording_nyaa(url: str, client: httpx.Client) -> tuple[str, str]:
-        del client
-        fetched.append(url)
-        return (_PARSED_URL, _SOURCE_TITLE)
-
-    monkeypatch.setattr(torrents, "fetch_nyaa_link", _recording_nyaa)
-    qbit = _FakeQbit(present={_HASH: "Existing Name"})
-    service = _service(qbit)
-
-    result = service.add(item=Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=_HASH), dry_run=True)
-
-    assert (result.outcome, result.name) == (AddStatus.ALREADY_IN_QBIT, "Existing Name")
-    assert fetched == []
-    assert qbit.add_calls == []
-
-
-def test_add_a_torrent_two_entries_list_is_fetched_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The second title listing a torrent finds it in qBittorrent, so its page is fetched once in all."""
-
-    fetched: list[str] = []
-
-    def _recording_nyaa(url: str, client: httpx.Client) -> tuple[str, str]:
-        del client
-        fetched.append(url)
-        return (_PARSED_URL, _SOURCE_TITLE)
-
-    monkeypatch.setattr(torrents, "fetch_nyaa_link", _recording_nyaa)
-    qbit = _FakeQbit(register_on_add=(_HASH, "Qbit Reported Name"))
-    service = _service(qbit)
-    item = Release(url="https://nyaa.si/view/1", tracker=Tracker.NYAA, infohash=_HASH)
-
-    first = service.add(item=item, dry_run=False)
-    second = service.add(item=item, dry_run=False)
-
-    assert (first.outcome, second.outcome) == (AddStatus.ADDED, AddStatus.ALREADY_IN_QBIT)
-    assert fetched == ["https://nyaa.si/view/1"]
-
-
-# --- TorrentService.mark_cross_seeds and a marked release's add ---------------
 
 _SEADEX = "b" * 40
 _CROSS = "c" * 40
-_NEWER = "d" * 40
-_EPISODES = [_TorrFile("Show/Show - 01.mkv", 100), _TorrFile("Show/Show - 02.mkv", 200)]
+_OTHER = "d" * 40
+_EPISODES = [_File("Show/Show - 01.mkv", 100), _File("Show/Show - 02.mkv", 200)]
 """The release's files as qBittorrent lists them inside a torrent's folder."""
-_ALREADY_IN_QBIT: Mapping[str, list[_TorrFile] | Exception] = {_CROSS: _EPISODES}
+_HELD_BY_CROSS: Mapping[str, list[_File] | Exception] = {_CROSS: _EPISODES}
 
 
 def _seadex_release() -> Release:
-    """SeaDex's public release for `_EPISODES`, under its own hash."""
+    """SeaDex's release of `_EPISODES`, under its own hash."""
 
     return make_release(
         files=["Show - 01.mkv", "Show - 02.mkv"], size=[100, 200], tracker=Tracker.NYAA, infohash=_SEADEX
     )
 
 
-def _row(infohash: str, *, category: str = _GRAB, state: str = "downloading", progress: float = 0.5) -> _TorrInfo:
-    """A torrent at `_EPISODES`'s total size, downloading and half done unless told otherwise."""
+def _holding(infohash: str, *, category: str = _GRAB, state: str = "downloading") -> _Torrent:
+    """A torrent at `_EPISODES`'s total size, half done and downloading unless told otherwise."""
 
-    return _TorrInfo(
-        infohash, "Cross", added_on=1_700_000_000, category=category, total_size=300, state=state, progress=progress
-    )
+    return _Torrent(infohash, "Cross", category=category, total_size=300, state=state, progress=0.5)
+
+
+def _seeding(infohash: str, *, category: str = _GRAB) -> _Torrent:
+    """A torrent at `_EPISODES`'s total size that has finished and is seeding."""
+
+    return _Torrent(infohash, "Cross", category=category, total_size=300, state="stalledUP", progress=1.0)
 
 
 def _marked(service: TorrentService, item: Release, *, pearlarr_imports: bool = True) -> str | None:
@@ -536,191 +341,189 @@ def _marked(service: TorrentService, item: Release, *, pearlarr_imports: bool = 
     return item.cross_seed_hash
 
 
-@pytest.mark.parametrize(
-    ("row", "pearlarr_imports"),
-    [
-        pytest.param(_row(_CROSS), True, id="downloading"),
-        pytest.param(_row(_CROSS), False, id="downloading-arr-imports"),
-        pytest.param(_row(_CROSS, category=_POST, state="stalledUP", progress=1.0), True, id="seeding-after-import"),
-    ],
-)
-def test_mark_cross_seeds_marks_a_torrent_holding_the_releases_files(row: _TorrInfo, pearlarr_imports: bool) -> None:
-    """A counted torrent with exactly the release's files under another hash marks the release with that hash."""
+class TestMarkingCrossSeeds:
+    """A release is marked with the hash of a torrent in the arr's categories that has exactly its files.
 
-    qbit = _FakeQbit(rows=(row,), files=_ALREADY_IN_QBIT)
+    Which torrents count depends on who imports them. When Pearlarr does, it's any torrent in the grab or the
+    post-import category. When the arr does, it's an unfinished one in the grab category, the only kind the arr imports
+    itself.
+    """
 
-    assert _marked(_service(qbit), _seadex_release(), pearlarr_imports=pearlarr_imports) == _CROSS
-
-
-@pytest.mark.parametrize(
-    ("rows", "files", "pearlarr_imports"),
-    [
-        pytest.param(
-            (_row(_CROSS),), {_CROSS: [_TorrFile("Show/Show - 01v2.mkv", 100), _EPISODES[1]]}, True, id="a-name-differs"
-        ),
-        pytest.param(
-            (_row(_CROSS),),
-            {_CROSS: [_EPISODES[0], replace(_EPISODES[1], priority=0)]},
-            True,
-            id="a-file-not-downloaded",
-        ),
-        pytest.param((_row(_CROSS, category="tv"),), _ALREADY_IN_QBIT, True, id="in-another-category"),
-        pytest.param((_row(_CROSS, category=_POST),), _ALREADY_IN_QBIT, False, id="after-import-arr-imports"),
-        pytest.param(
-            (_row(_CROSS), _row(_SEADEX, category="tv")), _ALREADY_IN_QBIT, True, id="seadexs-own-in-another-category"
-        ),
-        pytest.param(
-            (_row(_CROSS, state="stalledUP", progress=1.0),), _ALREADY_IN_QBIT, False, id="finished-arr-imports"
-        ),
-        pytest.param((_row(_CROSS, state="missingFiles"),), _ALREADY_IN_QBIT, True, id="errored"),
-    ],
-)
-def test_mark_cross_seeds_leaves_a_release_no_counted_torrent_holds(
-    rows: tuple[_TorrInfo, ...], files: Mapping[str, list[_TorrFile] | Exception], pearlarr_imports: bool
-) -> None:
-    """A release stays SeaDex's when no counted torrent has exactly its files, or SeaDex's own is in qBittorrent."""
-
-    qbit = _FakeQbit(rows=rows, files=files)
-
-    assert _marked(_service(qbit), _seadex_release(), pearlarr_imports=pearlarr_imports) is None
-
-
-@pytest.mark.parametrize(
-    ("item", "rows"),
-    [
-        pytest.param(_seadex_release(), (_row(_CROSS), _row(_SEADEX)), id="seadexs-own-at-that-size"),
-        pytest.param(replace(_seadex_release(), infohash=None), (_row(_CROSS),), id="no-hash"),
-    ],
-)
-def test_mark_cross_seeds_skips_a_release_without_reading_a_file_list(
-    item: Release, rows: tuple[_TorrInfo, ...]
-) -> None:
-    """A release SeaDex's own torrent has, or one with no hash (every private release), is left before any file-list read."""
-
-    qbit = _FakeQbit(rows=rows, files=_ALREADY_IN_QBIT)
-
-    assert _marked(_service(qbit), item) is None
-    assert qbit.files_reads == []
-
-
-def test_mark_cross_seeds_lists_once_a_run_and_reads_a_file_list_once() -> None:
-    """The categories are listed at the run's first title, and only a torrent at a release's total size has its files read."""
-
-    other_size = replace(_row(_NEWER), total_size=999)
-    qbit = _FakeQbit(rows=(_row(_CROSS), other_size), files=_ALREADY_IN_QBIT)
-    service = _service(qbit)
-
-    marks = [_marked(service, _seadex_release()) for _ in range(2)]
-
-    assert marks == [_CROSS, _CROSS]
-    assert qbit.category_lists == [_GRAB, _POST]
-    assert qbit.files_reads == [_CROSS]
-
-
-@respx.mock
-def test_mark_cross_seeds_looks_again_after_a_title_whose_grab_category_could_not_be_read() -> None:
-    """A title checked while the arr's download clients can't be read is left unmarked, and the next title looks."""
-
-    respx.get("http://arr.test/api/v3/downloadclient").side_effect = [
-        httpx.Response(500),
-        httpx.Response(200, json=[download_client_json(sonarr_client_fields(grab=_GRAB, post_import=_POST))]),
-    ]
-    qbit = _FakeQbit(rows=(_row(_CROSS),), files=_ALREADY_IN_QBIT)
-    sources = CategorySources(replace(bind_arr_http()[0], retries=0), cast("qbittorrentapi.Client", qbit))
-    service = _service(qbit, categories=ArrCategoryResolver(Arr.SONARR, ArrSettings(), sources))
-
-    assert [_marked(service, _seadex_release()) for _ in range(2)] == [None, _CROSS]
-
-
-def test_mark_cross_seeds_takes_the_oldest_holder() -> None:
-    """Of two torrents with the release's files, the oldest marks it, though the newer one has finished."""
-
-    newer = replace(_row(_NEWER, state="stalledUP", progress=1.0), added_on=1_700_000_500)
-    qbit = _FakeQbit(rows=(newer, _row(_CROSS)), files={_CROSS: _EPISODES, _NEWER: _EPISODES})
-
-    assert _marked(_service(qbit), _seadex_release()) == _CROSS
-
-
-def test_mark_cross_seeds_passes_over_a_holder_gone_at_its_file_list() -> None:
-    """A torrent that left qBittorrent before its files were read gives way to the next one."""
-
-    newer = replace(_row(_NEWER), added_on=1_700_000_500)
-    qbit = _FakeQbit(rows=(_row(_CROSS), newer), files={_NEWER: _EPISODES})
-
-    assert _marked(_service(qbit), _seadex_release()) == _NEWER
-
-
-@pytest.mark.parametrize(
-    ("list_error", "files"),
-    [
-        pytest.param(qbittorrentapi.APIConnectionError("Connection refused"), _ALREADY_IN_QBIT, id="list"),
-        pytest.param(None, {_CROSS: qbittorrentapi.APIConnectionError("Connection refused")}, id="file-list"),
-    ],
-)
-def test_mark_cross_seeds_a_failed_read_warns_once_and_reads_nothing_more(
-    list_error: Exception | None, files: Mapping[str, list[_TorrFile] | Exception]
-) -> None:
-    """A failed qBittorrent read warns once: the run's later titles go unmarked and read nothing again."""
-
-    recording = install_recording_hub()
-    qbit = _FakeQbit(rows=(_row(_CROSS),), files=files, list_error=list_error)
-    service = _service(qbit)
-
-    marks = [_marked(service, _seadex_release()) for _ in range(2)]
-
-    assert marks == [None, None]
-    warning = (
-        "Could not read qBittorrent's torrents (APIConnectionError) - "
-        "this run may grab a release that another torrent already has"
+    @pytest.mark.parametrize(
+        ("torrent", "pearlarr_imports"),
+        [
+            pytest.param(_holding(_CROSS), True, id="downloading"),
+            pytest.param(_holding(_CROSS), False, id="downloading-arr-imports"),
+            pytest.param(_seeding(_CROSS, category=_POST), True, id="seeding-after-import"),
+        ],
     )
-    assert diagnostic_messages(recording, Severity.WARNING) == [warning]
+    def test_a_torrent_that_counts_and_has_the_releases_files_marks_it(
+        self, torrent: _Torrent, pearlarr_imports: bool
+    ) -> None:
+        qbit = _Qbit(torrents=(torrent,), files=_HELD_BY_CROSS)
 
+        assert _marked(_service(qbit), _seadex_release(), pearlarr_imports=pearlarr_imports) == _CROSS
 
-@pytest.mark.parametrize(
-    ("arr", "wait_mode", "marked"),
-    [
-        pytest.param(Arr.SONARR, ImportWaitMode.BLOCKING, _CROSS, id="pearlarr-imports"),
-        pytest.param(Arr.SONARR, ImportWaitMode.OFF, None, id="wait-off"),
-        pytest.param(Arr.RADARR, ImportWaitMode.BLOCKING, None, id="radarr"),
-    ],
-)
-def test_a_runs_seadex_dict_carries_a_finished_cross_seed_only_when_pearlarr_imports(
-    arr: Arr, wait_mode: ImportWaitMode, marked: str | None
-) -> None:
-    """The dict a run builds from a SeaDex entry is marked, a finished torrent counting only on a Sonarr run that waits."""
-
-    qbit = _FakeQbit(rows=(_row(_CROSS, category=_POST, state="stalledUP", progress=1.0),), files=_ALREADY_IN_QBIT)
-    services = ArrRunServices(replace(make_run_deps(), torrents=_service(qbit)), arr)
-    services.bind_arr_run(ArrRunState(arr=arr, import_wait_mode=wait_mode))
-    listed = make_torrent_record(
-        release_group="Group", infohash=_SEADEX, file_names=("Show - 01.mkv", "Show - 02.mkv"), file_sizes=(100, 200)
+    @pytest.mark.parametrize(
+        ("torrents", "files", "pearlarr_imports"),
+        [
+            pytest.param(
+                (_holding(_CROSS),),
+                {_CROSS: [_File("Show/Show - 01v2.mkv", 100), _EPISODES[1]]},
+                True,
+                id="a-name-differs",
+            ),
+            pytest.param(
+                (_holding(_CROSS),),
+                {_CROSS: [_EPISODES[0], replace(_EPISODES[1], priority=0)]},
+                True,
+                id="a-file-not-downloaded",
+            ),
+            pytest.param((_holding(_CROSS, category="tv"),), _HELD_BY_CROSS, True, id="in-another-category"),
+            pytest.param((_holding(_CROSS, category=_POST),), _HELD_BY_CROSS, False, id="after-import-arr-imports"),
+            pytest.param((_seeding(_CROSS),), _HELD_BY_CROSS, False, id="finished-arr-imports"),
+            pytest.param((_holding(_CROSS, state="missingFiles"),), _HELD_BY_CROSS, True, id="errored"),
+            pytest.param(
+                (_holding(_CROSS), _holding(_SEADEX, category="tv")),
+                _HELD_BY_CROSS,
+                True,
+                id="seadexs-own-in-another-category",
+            ),
+        ],
     )
+    def test_a_release_no_torrent_that_counts_has_stays_seadexs(
+        self, torrents: tuple[_Torrent, ...], files: Mapping[str, list[_File] | Exception], pearlarr_imports: bool
+    ) -> None:
+        """So does one whose own torrent is anywhere in qBittorrent."""
 
-    seadex_dict = services.get_seadex_dict(make_entry_record(torrents=(listed,)))
+        qbit = _Qbit(torrents=torrents, files=files)
 
-    (item,) = seadex_dict["Group"].releases.values()
-    assert item.cross_seed_hash == marked
+        assert _marked(_service(qbit), _seadex_release(), pearlarr_imports=pearlarr_imports) is None
+
+    def test_a_run_with_no_qbittorrent_marks_nothing(self) -> None:
+        # qBittorrent left out of the config makes every run a dry run, with no client to ask.
+        assert _marked(_service(None), _seadex_release()) is None
+
+    def test_each_release_of_each_group_is_checked(self) -> None:
+        low = make_release(url="https://nyaa.si/view/2", files=["Show - 01 [720p].mkv"], size=[150])
+        high = make_release(url="https://nyaa.si/view/3", files=["Show - 01 [1080p].mkv"], size=[250])
+        held = _seadex_release()
+        qbit = _Qbit(torrents=(_holding(_CROSS),), files=_HELD_BY_CROSS)
+
+        _service(qbit).mark_cross_seeds(
+            {
+                "First": GroupReleases(releases={low.url: low}),
+                "Second": GroupReleases(releases={high.url: high, held.url: held}),
+            }
+        )
+
+        assert (low.cross_seed_hash, high.cross_seed_hash, held.cross_seed_hash) == (None, None, _CROSS)
+
+    def test_the_oldest_of_two_torrents_with_the_files_marks_it(self) -> None:
+        # Every run chooses the same one, though here the newer has finished.
+        newer = replace(_seeding(_OTHER), added_on=1_700_000_500)
+        qbit = _Qbit(torrents=(newer, _holding(_CROSS)), files={_CROSS: _EPISODES, _OTHER: _EPISODES})
+
+        assert _marked(_service(qbit), _seadex_release()) == _CROSS
+
+    def test_a_torrent_that_left_before_its_files_were_read_gives_way_to_the_next(self) -> None:
+        qbit = _Qbit(torrents=(_holding(_CROSS), _holding(_OTHER)), files={_OTHER: _EPISODES})
+
+        assert _marked(_service(qbit), _seadex_release()) == _OTHER
+
+    @respx.mock
+    def test_a_title_checked_while_the_arrs_clients_cant_be_read_is_left_and_the_next_title_looks(self) -> None:
+        respx.get("http://arr.test/api/v3/downloadclient").side_effect = [
+            httpx.Response(500),
+            httpx.Response(200, json=[download_client_json(sonarr_client_fields(grab=_GRAB))]),
+        ]
+        qbit = _Qbit(torrents=(_holding(_CROSS),), files=_HELD_BY_CROSS)
+        sources = CategorySources(replace(bind_arr_http()[0], retries=0), cast("qbittorrentapi.Client", qbit))
+        service = _service(qbit, categories=ArrCategoryResolver(Arr.SONARR, ArrSettings(), sources))
+
+        assert [_marked(service, _seadex_release()) for _ in range(2)] == [None, _CROSS]
+
+    @pytest.mark.parametrize(
+        ("list_error", "files"),
+        [
+            pytest.param(qbittorrentapi.APIConnectionError("Connection refused"), _HELD_BY_CROSS, id="listing"),
+            pytest.param(None, {_CROSS: qbittorrentapi.APIConnectionError("Connection refused")}, id="a-file-list"),
+        ],
+    )
+    def test_a_read_qbittorrent_fails_warns_once_and_the_runs_later_titles_go_unmarked(
+        self, list_error: Exception | None, files: Mapping[str, list[_File] | Exception]
+    ) -> None:
+        recording = install_recording_hub()
+        qbit = _Qbit(torrents=(_holding(_CROSS),), files=files, list_error=list_error)
+        service = _service(qbit)
+
+        marks = [_marked(service, _seadex_release()) for _ in range(2)]
+
+        assert marks == [None, None]
+        assert diagnostic_messages(recording, Severity.WARNING) == [
+            (
+                "Could not read qBittorrent's torrents (APIConnectionError) - "
+                "this run may grab a release that another torrent already has"
+            )
+        ]
+
+    def test_a_run_lists_each_category_once_and_reads_only_the_files_of_torrents_at_a_releases_size(self) -> None:
+        # A category can hold thousands of torrents. The one listed first would be read first if its size didn't rule
+        # it out.
+        at_another_size = replace(_holding(_OTHER), total_size=999)
+        qbit = _Qbit(torrents=(at_another_size, _holding(_CROSS)), files=_HELD_BY_CROSS)
+        service = _service(qbit)
+
+        marks = [_marked(service, _seadex_release()) for _ in range(2)]
+
+        assert marks == [_CROSS, _CROSS]
+        assert qbit.category_lists == [_GRAB, _POST]
+        assert qbit.files_reads == [_CROSS]
+
+    @pytest.mark.parametrize(
+        ("arr", "wait_mode", "marked"),
+        [
+            pytest.param(Arr.SONARR, ImportWaitMode.BLOCKING, _CROSS, id="sonarr-that-waits"),
+            pytest.param(Arr.SONARR, ImportWaitMode.OFF, None, id="sonarr-with-the-wait-off"),
+            pytest.param(Arr.RADARR, ImportWaitMode.BLOCKING, None, id="radarr"),
+        ],
+    )
+    def test_a_runs_releases_are_marked_as_pearlarr_importing_only_on_a_sonarr_run_that_waits(
+        self, arr: Arr, wait_mode: ImportWaitMode, marked: str | None
+    ) -> None:
+        # The torrent has finished, so it counts only when Pearlarr imports.
+        qbit = _Qbit(torrents=(_seeding(_CROSS),), files=_HELD_BY_CROSS)
+        services = ArrRunServices(replace(make_run_deps(), torrents=_service(qbit)), arr)
+        services.bind_arr_run(ArrRunState(arr=arr, import_wait_mode=wait_mode))
+        listed = make_torrent_record(
+            release_group="Group", file_names=("Show - 01.mkv", "Show - 02.mkv"), file_sizes=(100, 200)
+        )
+
+        seadex_dict = services.get_seadex_dict(make_entry_record(torrents=(listed,)))
+
+        (item,) = seadex_dict["Group"].releases.values()
+        assert item.cross_seed_hash == marked
 
 
-def test_add_a_marked_release_is_its_cross_seed() -> None:
-    """A marked release is ALREADY_IN_QBIT as the torrent with its files, and SeaDex's is never added."""
+class TestAddingAMarkedRelease:
+    """A marked release's torrent is its cross-seed, and SeaDex's own is never added."""
 
-    qbit = _FakeQbit(present={_CROSS: "Cross"})
-    item = replace(_seadex_release(), cross_seed_hash=_CROSS)
+    def test_it_is_found_as_its_cross_seed(self) -> None:
+        qbit = _Qbit(torrents=(_Torrent(_CROSS, "Cross"),))
 
-    result = _service(qbit).add(item=item, dry_run=False)
+        result = _service(qbit).add(item=replace(_seadex_release(), cross_seed_hash=_CROSS), dry_run=False)
 
-    assert (result.outcome, result.name) == (AddStatus.ALREADY_IN_QBIT, "Cross")
-    assert qbit.add_calls == []
+        assert (result.outcome, result.name) == (AddStatus.ALREADY_IN_QBIT, "Cross")
+        assert qbit.added == []
 
+    @respx.mock
+    def test_its_cross_seed_having_left_fails_the_add(self) -> None:
+        # Adding SeaDex's torrent here would put it under the cross-seed's pending import.
+        serve_nyaa_torrents(1)
+        qbit = _Qbit()
 
-def test_add_a_marked_release_whose_cross_seed_left_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A marked release whose torrent left qBittorrent fails its grab instead of adding SeaDex's under its pending import."""
+        with pytest.raises(TorrentAddError) as raised:
+            _service(qbit).add(item=replace(_seadex_release(), cross_seed_hash=_CROSS), dry_run=False)
 
-    _patch_nyaa_parser(monkeypatch)
-    qbit = _FakeQbit()
-
-    with pytest.raises(TorrentAddError, match="left qBittorrent"):
-        _service(qbit).add(item=replace(_seadex_release(), cross_seed_hash=_CROSS), dry_run=False)
-
-    assert qbit.add_calls == []
+        assert str(raised.value) == "the torrent that has this release's files left qBittorrent during the run"
+        assert qbit.added == []

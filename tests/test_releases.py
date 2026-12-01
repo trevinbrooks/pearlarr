@@ -3,7 +3,7 @@
 
 import pytest
 
-from pearlarr.releases import EpisodeKey, OrderOnlyKey, PlacedEpisode, PrintedKey, normalized_infohash
+from pearlarr.releases import EpisodeKey, OrderOnlyKey, PlacedEpisode, PrintedKey, Release, normalized_infohash
 
 # --- normalized_infohash ------------------------------------------------------
 
@@ -20,6 +20,10 @@ from pearlarr.releases import EpisodeKey, OrderOnlyKey, PlacedEpisode, PrintedKe
 )
 def test_normalized_infohash_is_stripped_lowercase_or_none(raw: str | None, expected: str | None) -> None:
     assert normalized_infohash(raw) == expected
+
+
+def test_a_release_has_its_hash_in_that_spelling_from_the_start() -> None:
+    assert Release(infohash="  ABCDEF0123  ").infohash == "abcdef0123"
 
 
 # --- OrderOnlyKey -------------------------------------------------------------
