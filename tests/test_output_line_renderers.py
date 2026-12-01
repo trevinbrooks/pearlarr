@@ -584,6 +584,69 @@ class TestWhereALineSaysItIs:
         )
 
 
+class TestWhichLinesALevelKeeps:
+    """The console and the log file keep each line at or above the level, line by line."""
+
+    def test_a_warning_level_keeps_only_the_summary_lines_that_need_action(self) -> None:
+        assert _written(_summary_with_records(), level=logging.WARNING) == (
+            f"{_TS} WARNING [summary] needs action title=Monogatari group=Okay-Subs "
+            'reason="private tracker" cause=private_only link=https://releases.moe/98765\n'
+        )
+
+    def test_lines_the_level_hides_still_move_the_place(self) -> None:
+        skipped = ReleaseSkipped(group="Okay-Subs", tracker="AnimeBytes", reason=SkipReason.PRIVATE_ONLY, scope=_TITLE)
+
+        assert _written(skipped, after=_IN_A_TITLE, level=logging.WARNING) == (
+            f"{_TS} WARNING [sonarr › [3/182] Frieren › title] release skipped group=Okay-Subs tracker=AnimeBytes "
+            "reason=private_only\n"
+        )
+
+
+class TestTheConsole:
+    """The console without a live display writes the log file's lines as it gets them."""
+
+    def test_the_console_writes_the_log_file_lines_but_not_the_notes_for_the_file(self, tmp_path: Path) -> None:
+        console = io.StringIO()
+        console_renderer = PlainRenderer(console)
+        log_renderer = FileLogRenderer(str(tmp_path))
+        for event in (
+            PearlarrStarted(version="v1.4.2", data_dir="/config"),
+            ScopeOpened(scope=_BOOT, label="boot"),
+            BootStepStarted(scope=_STEP, label="Reading config"),
+            BootStepFinished(
+                scope=_STEP, label="Reading config", outcome=OutcomeKind.IMPORTED, detail=None, elapsed_s=0.02
+            ),
+            Diagnostic(
+                severity=Severity.INFO,
+                message="Config schema v6 -> v7: no functional changes",
+                origin="Pearlarr",
+                file_only=True,
+            ),
+        ):
+            console_renderer.handle(event, _EPOCH)
+            log_renderer.handle(event, _EPOCH)
+        log_renderer.close()
+
+        started = f"{_TS} INFO [run] Pearlarr started version=v1.4.2 data_dir=/config\n"
+        config_read = f"{_TS} INFO [boot › Reading config] done outcome=ok elapsed_s=0.02\n"
+        file_note = f"{_TS} INFO [Pearlarr] Config schema v6 -> v7: no functional changes during=boot\n"
+        assert (console.getvalue(), (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")) == (
+            started + config_read,
+            started + config_read + file_note,
+        )
+
+    def test_a_console_line_is_flushed_as_it_is_written(self) -> None:
+        # A piped console or a container's log would lag behind the run otherwise.
+        piped = io.BytesIO()
+        # newline="" keeps Windows from writing "\r\n" for the line's end.
+        console = io.TextIOWrapper(piped, encoding="utf-8", newline="")
+        renderer = PlainRenderer(console)
+
+        renderer.handle(PearlarrStarted(version="v1.4.2", data_dir="/config"), _EPOCH)
+
+        assert piped.getvalue() == f"{_TS} INFO [run] Pearlarr started version=v1.4.2 data_dir=/config\n".encode()
+
+
 _WHEN = datetime.fromtimestamp(_EPOCH)
 _TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 2)
 
@@ -658,112 +721,6 @@ def _summary_ready() -> ArrRunSummaryReady:
 def _plain_renderer() -> tuple[PlainRenderer, io.StringIO]:
     stream = io.StringIO()
     return PlainRenderer(stream), stream
-
-
-def test_file_log_renderer_honors_the_configured_level_but_still_advances_the_open_scopes(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.set_level(logging.WARNING)
-
-    for event in _open_title_scope_events():
-        renderer.handle(event, _EPOCH)  # all INFO: filtered, but the open scopes must still advance
-    renderer.handle(Diagnostic(severity=Severity.WARNING, message="late warning", origin="anilist"), _EPOCH)
-    renderer.close()
-
-    content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-    assert content == (f'{_TS} WARNING [anilist] late warning during="Frieren: Beyond Journey\'s End"\n')
-
-
-def test_a_failed_row_finish_admits_through_a_warning_level_renderer(tmp_path: Path) -> None:
-    # severity_of(RowFinished) is category-based, so a FAILED
-    # outcome line (ERROR) survives a raised file level while a success drops.
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.set_level(logging.WARNING)
-
-    renderer.handle(RowFinished(label="Ok Show", outcome=Outcome.IMPORTED, files=1, waited_s=5.0), _EPOCH)
-    renderer.handle(RowFinished(label="Bad Show", outcome=Outcome.DOWNLOAD_ERRORED, files=None, waited_s=5.0), _EPOCH)
-    renderer.close()
-
-    content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-    assert "Ok Show" not in content
-    assert f'{_TS} ERROR [wait] errored torrent="Bad Show" waited_s=5.00\n' in content
-
-
-def test_a_warning_file_level_admits_per_line_within_the_summary(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.set_level(logging.WARNING)
-
-    renderer.handle(_summary_ready(), _EPOCH)
-    renderer.close()
-
-    # Line-granular admission: the WARNING needs-action row lands. The INFO
-    # head line and the INFO added row drop.
-    lines = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8").splitlines()
-    assert lines == [
-        (
-            f"{_TS} WARNING [summary] needs action title=Monogatari group=Okay-Subs "
-            f'reason="private tracker" cause=private_only link=https://releases.moe/98765'
-        ),
-    ]
-
-
-def test_file_only_diagnostics_reach_the_file_but_not_stdout(tmp_path: Path) -> None:
-    note = Diagnostic(severity=Severity.WARNING, message="renderer failed", origin="output.hub", file_only=True)
-    plain_renderer, stream = _plain_renderer()
-    file_log_renderer = FileLogRenderer(str(tmp_path))
-
-    plain_renderer.handle(note, _EPOCH)
-    file_log_renderer.handle(note, _EPOCH)
-    file_log_renderer.close()
-
-    assert stream.getvalue() == ""
-    assert "renderer failed" in (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-
-
-def test_line_and_file_output_are_byte_identical(tmp_path: Path) -> None:
-    events: list[Event] = [
-        PearlarrStarted(version="v1.0.0", data_dir="/data"),
-        *_open_title_scope_events(),
-        TitleHeader(state=TitleState.CHECKING, title="Frieren", scope=_TITLE_SCOPE),
-        Diagnostic(severity=Severity.WARNING, message="rate limited", origin="anilist"),
-        ScanFinished(arr=Arr.SONARR),
-        _summary_ready(),
-        ArrRunFinished(arr=Arr.SONARR),
-    ]
-    plain_renderer, stream = _plain_renderer()
-    file_log_renderer = FileLogRenderer(str(tmp_path))
-
-    for event in events:
-        plain_renderer.handle(event, _EPOCH)
-        file_log_renderer.handle(event, _EPOCH)
-    file_log_renderer.close()
-
-    assert stream.getvalue() == (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-    assert stream.getvalue() != ""
-
-
-def test_line_and_file_parity_holds_at_a_warning_level(tmp_path: Path) -> None:
-    # plain == file is structural at EVERY level (raw set_level, S4): the sole
-    # divergence is the file_only carve-out.
-    events: list[Event] = [
-        Diagnostic(severity=Severity.WARNING, message="rate limited", origin="anilist"),
-        *_open_title_scope_events(),  # INFO scan events: dropped by both renderers
-        Diagnostic(severity=Severity.WARNING, message="renderer failed", origin="output.hub", file_only=True),
-    ]
-    plain_renderer, stream = _plain_renderer()
-    file_log_renderer = FileLogRenderer(str(tmp_path))
-    plain_renderer.set_level(logging.WARNING)
-    file_log_renderer.set_level(logging.WARNING)
-
-    for event in events:
-        plain_renderer.handle(event, _EPOCH)
-        file_log_renderer.handle(event, _EPOCH)
-    file_log_renderer.close()
-
-    file_lines = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8").splitlines(keepends=True)
-    assert sum("renderer failed" in line for line in file_lines) == 1
-    # stdout bytes == file bytes minus exactly the file_only line.
-    assert stream.getvalue() == "".join(line for line in file_lines if "renderer failed" not in line)
-    assert stream.getvalue() != ""
 
 
 def _pin_mtime(path: Path, when: datetime) -> None:
