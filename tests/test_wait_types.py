@@ -1,8 +1,8 @@
 # pyright: strict
-"""What the wait pass reads off a poll.
+"""What the wait pass reads off a poll, and the words it ends a row with.
 
-A pending import's state, whether another TVDB order explains the files left for a hand import, and the download bar a
-qBittorrent row gives.
+A pending import's state, whether another TVDB order explains the files left for a hand import, the download bar a
+qBittorrent row gives, and the width of each outcome's word.
 """
 
 from types import SimpleNamespace
@@ -132,6 +132,6 @@ class TestDownloadBarReading:
         assert download_progress_of(row) == bar
 
 
-def test_every_outcome_word_fits_the_state_column() -> None:
-    # The outcome line prints the word in a fixed column, so a new outcome's word must fit it.
-    assert all(len(outcome.word) <= STATE_WIDTH for outcome in Outcome)
+def test_every_outcome_word_fits_the_state_column_so_its_rows_label_lines_up_with_the_title_rows() -> None:
+    # An outcome line pads its word to the state column the title rows use, and a longer word pushes the label right.
+    assert [outcome for outcome in Outcome if len(outcome.word) > STATE_WIDTH] == []
