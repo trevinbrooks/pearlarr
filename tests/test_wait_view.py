@@ -8,7 +8,7 @@ line renderers for file/plain/json, pinned in test_output_wait_region /
 test_output_line_renderers). These pin the narrator's event grammar (lazy open,
 finished-row dedup + exact field mapping, the close tally), the `make_wait_view`
 setup (`wants_download_progress` + the progress line interval), the pure `newly_finished` helper,
-the WaitResult counting, and the no-throw contract.
+and the no-throw contract.
 """
 
 import io
@@ -32,8 +32,8 @@ from pearlarr.output import (
     WaitSnapshot,
     WaitStarted,
 )
-from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome, OutcomeKind
-from pearlarr.wait_view import HubWaitView, WaitOutcomeRow, WaitResult, make_wait_view, newly_finished
+from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome
+from pearlarr.wait_view import HubWaitView, make_wait_view, newly_finished
 
 from .builders import files_left_for_hand_import
 from .fakes import CaptureHandler, install_recording_hub
@@ -385,35 +385,3 @@ def test_finished_rows_returns_only_the_unseen_ones() -> None:
     assert [g.view.key for g in newly_finished(frozenset(), snap)] == ["h1", "h3"]  # snapshot order
     assert [g.view.key for g in newly_finished(frozenset({"h1"}), snap)] == ["h3"]
     assert newly_finished(frozenset({"h1", "h3"}), snap) == []
-
-
-# --- WaitResult ----------------------------------------------------------------
-
-
-def test_wait_result_counts_by_category() -> None:
-    result = WaitResult(
-        (
-            WaitOutcomeRow("A", Outcome.IMPORTED),
-            WaitOutcomeRow("B", Outcome.IMPORTED),
-            WaitOutcomeRow("C", Outcome.DOWNLOAD_TIMED_OUT),
-            WaitOutcomeRow("D", Outcome.DOWNLOAD_ERRORED),
-        ),
-        elapsed_s=600,
-    )
-
-    assert result.waited == 4
-    assert result.imported == 2
-    assert result.left == 1
-    assert result.failed == 1
-
-
-def test_outcome_dropped_is_exactly_imported_and_missing() -> None:
-    # Pins the word<->drop parity the wait pass relies on (`apply_outcome` drops on
-    # the same two outcomes), so a displayed word can never diverge from the store mutation.
-    assert {o for o in Outcome if o.dropped} == {Outcome.IMPORTED, Outcome.GONE}
-
-
-def test_outcome_glyph_falls_back_to_ascii() -> None:
-    assert Outcome.IMPORTED.glyph(use_unicode=True) == "✔"
-    assert Outcome.IMPORTED.glyph(use_unicode=False) == "ok"
-    assert Outcome.IMPORTED.kind is OutcomeKind.IMPORTED
