@@ -395,7 +395,7 @@ def test_every_enabled_client_counts_as_watching() -> None:
 @pytest.mark.parametrize("preferences", [{"use_subcategories": True}, {}], ids=["on", "not-reported"])
 def test_a_subcategory_is_watched_under_the_category_a_client_names(preferences: dict[str, object]) -> None:
     _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(qbit=QbitCategoryReads(None, preferences))
+    resolver, _ = _resolver(qbit=QbitCategoryReads(preferences))
 
     assert resolver.category_watch("tv-sonarr/done") is Watch.WATCHED
     assert resolver.is_unwatched("tv-sonarr/done") is False
@@ -404,7 +404,7 @@ def test_a_subcategory_is_watched_under_the_category_a_client_names(preferences:
 @respx.mock
 def test_with_subcategories_off_a_name_under_a_watched_one_is_its_own_category() -> None:
     _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(qbit=QbitCategoryReads(None, {"use_subcategories": False}))
+    resolver, _ = _resolver(qbit=QbitCategoryReads({"use_subcategories": False}))
 
     assert resolver.category_watch("tv-sonarr/done") is Watch.UNWATCHED
     assert resolver.is_unwatched("tv-sonarr/done") is True
@@ -415,7 +415,7 @@ def test_with_subcategories_off_a_name_under_a_watched_one_is_its_own_category()
 def test_an_unreadable_subcategory_setting_leaves_a_subcategory_unread_until_it_reads() -> None:
     _sonarr_watches_tv_sonarr()
     down = qbittorrentapi.APIConnectionError("down")
-    resolver, _ = _resolver(qbit=QbitCategoryReads(None, down, down, {"use_subcategories": False}))
+    resolver, _ = _resolver(qbit=QbitCategoryReads(down, down, {"use_subcategories": False}))
 
     assert resolver.category_watch("tv-sonarr/done") is Watch.UNREAD
     assert resolver.is_unwatched("tv-sonarr/done") is False
@@ -478,6 +478,6 @@ def test_torrent_watch_goes_by_the_category_qbittorrent_holds_the_torrent_in(
     watch: Watch,
 ) -> None:
     _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(qbit=QbitCategoryReads(category))
+    resolver, _ = _resolver(qbit=QbitCategoryReads(category=category))
 
     assert resolver.torrent_watch("h") is watch

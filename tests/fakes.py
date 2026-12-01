@@ -205,15 +205,15 @@ class _CategoryRow:
 class QbitCategoryReads:
     """A qBittorrent stub for the two reads the category resolver makes.
 
-    Every torrent sits in `category`, which a test may change between reads: None is a torrent qBittorrent
-    doesn't have, and an exception is a failed read. `preferences` answers the settings read, each answer
-    once and the last one from then on.
+    `preferences` answers the settings read, each answer once and the last one from then on. Every torrent
+    sits in `category`, which a test may change between reads: None is a torrent qBittorrent doesn't have.
+    An exception in either is a failed read.
     """
 
     def __init__(
         self,
-        category: str | Exception | None = None,
         *preferences: dict[str, object] | Exception,
+        category: str | Exception | None = None,
     ) -> None:
         self.category = category
         self._preferences = list(preferences) or [{}]

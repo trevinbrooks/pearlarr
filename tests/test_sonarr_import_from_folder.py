@@ -262,7 +262,7 @@ class TestUnwatchedTorrentImport:
         history holds only the neutral page.
         """
 
-        qbit = QbitCategoryReads(category)
+        qbit = QbitCategoryReads(category=category)
         categories = make_fetched_categories(grab="tv-sonarr", post_import=None, qbit=qbit.client())
         strat, sonarr = make_sonarr_for_import(candidates=[], categories=categories)
         sonarr.commands_return = [RESCAN_AFTER_ADD]
