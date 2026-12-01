@@ -9,7 +9,7 @@ there always leaves its title uncached.
 
 Each case checks a title the way a run does: the filter builds the entry's groups, the plan marks what to grab and
 posts its private-only notices, and the grab adds, warns, files the needs-action row and caches or not. The choice
-among groups covering the same files is `test_grab_planner.py`'s to prove, and the build `test_seadex_dict.py`'s.
+among groups covering the same files is `test_grab_planner.py`'s to prove, and the build `test_seadex_filter.py`'s.
 
 The cases set each release's episodes from the episodes its file names number, where a Sonarr run places them with
 the series, its orders and the name reader, none of which these cases are about.
