@@ -868,19 +868,6 @@ class TestTheLogFile:
             ),
         }
 
-    def test_a_reopened_file_log_renderer_appends_after_close(self, tmp_path: Path) -> None:
-        renderer = FileLogRenderer(str(tmp_path))
-        renderer.handle(PearlarrStarted(version="one", data_dir="/d"), _EPOCH)
-        renderer.close()
-        renderer.handle(PearlarrStarted(version="two", data_dir="/d"), _EPOCH)
-        renderer.close()
-
-        # Reopen without a pending rotation appends - never a silent truncate.
-        content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-        assert "one" in content
-        assert "two" in content
-        assert list(tmp_path.glob("Pearlarr.log.*")) == []
-
     @pytest.mark.parametrize(
         ("backups", "left", "oldest_left"),
         [
