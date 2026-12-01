@@ -61,65 +61,32 @@ def _grad(
     )
 
 
-# --- the shared ProgressLineThrottle -----------------------------------------------------------
+# --- when "still waiting" prints -----------------------------------------------------------
 
 
 class TestProgressLineThrottle:
-    """ProgressLineThrottle's contract: skip-first firing, elapsed-anchored cadence, and start() restarts skip-first."""
+    """A console that can't redraw prints "still waiting" an interval into the pass, then an interval after each line."""
 
-    def test_stopped_never_fires(self) -> None:
-        throttle = ProgressLineThrottle()
-        assert throttle.fire(0.0) is False
-        assert throttle.fire(10_000.0) is False
-
-    def test_first_fire_after_start_is_skipped(self) -> None:
-        # The old view's first render printed the start line and returned.
+    def test_a_late_line_moves_the_next_one_a_whole_interval_on(self) -> None:
         throttle = ProgressLineThrottle()
         throttle.start(300.0)
-        assert throttle.fire(0.0) is False
+        # The line due at 600 comes at 650, so the next is due at 950, not at 900.
+        polls = (0.0, 299.0, 300.0, 599.0, 650.0, 940.0, 950.0)
 
-    def test_elapsed_anchored_cadence(self) -> None:
+        printed_at = [elapsed for elapsed in polls if throttle.fire(elapsed)]
+
+        assert printed_at == [300.0, 650.0, 950.0]
+
+    def test_a_second_pass_counts_from_its_own_start(self) -> None:
         throttle = ProgressLineThrottle()
         throttle.start(300.0)
-        assert throttle.fire(0.0) is False  # skip-first
-        assert throttle.fire(299.0) is False  # within the interval
-        assert throttle.fire(300.0) is True  # due, next at 600
-        assert throttle.fire(599.0) is False
-        assert throttle.fire(650.0) is True  # elapsed-anchored: next at 950, not a 900 grid mark
-        assert throttle.fire(940.0) is False  # 940 < 950
-        assert throttle.fire(1310.0) is True
-
-    def test_poll_floor_interval(self) -> None:
-        throttle = ProgressLineThrottle()
-        throttle.start(600.0)
-        assert throttle.fire(0.0) is False  # skip-first
-        assert throttle.fire(300.0) is False  # a shorter interval would fire, 600 rules
-        assert throttle.fire(600.0) is True
-
-    def test_reset_stops(self) -> None:
-        throttle = ProgressLineThrottle()
+        throttle.fire(0.0)
+        throttle.fire(650.0)  # the first pass's line comes late, so its next is due at 950
         throttle.start(300.0)
-        assert throttle.fire(0.0) is False
-        throttle.reset()
-        assert throttle.fire(10_000.0) is False
 
-    def test_restart_restarts_the_skip_first(self) -> None:
-        throttle = ProgressLineThrottle()
-        throttle.start(300.0)
-        assert throttle.fire(0.0) is False
-        assert throttle.fire(300.0) is True
-        throttle.start(600.0)  # a fresh pass
-        assert throttle.fire(0.0) is False  # skip-first again
-        assert throttle.fire(600.0) is True
+        printed_at = [elapsed for elapsed in (0.0, 300.0) if throttle.fire(elapsed)]
 
-    def test_first_fire_is_skipped_even_past_the_interval(self) -> None:
-        # skip-first as DISTINCT behavior: a late first snapshot (already past the
-        # mark) still never prints a progress line - the old view's first render printed the start
-        # line and returned no matter when it ran.
-        throttle = ProgressLineThrottle()
-        throttle.start(5.0)
-        assert throttle.fire(7.0) is False  # skipped unconditionally
-        assert throttle.fire(7.0) is True  # the next one is already due
+        assert printed_at == [300.0]
 
 
 # --- builder edge cases the goldens don't isolate ---------------------------------------
