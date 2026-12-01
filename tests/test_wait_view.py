@@ -32,7 +32,6 @@ from pearlarr.output import (
     WaitSnapshot,
     WaitStarted,
 )
-from pearlarr.output.console_text import STATE_WIDTH
 from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome, OutcomeKind
 from pearlarr.wait_view import HubWaitView, WaitOutcomeRow, WaitResult, make_wait_view, newly_finished
 
@@ -406,11 +405,6 @@ def test_wait_result_counts_by_category() -> None:
     assert result.imported == 2
     assert result.left == 1
     assert result.failed == 1
-
-
-def test_every_outcome_word_fits_the_state_column() -> None:
-    # The outcome line prints the word in a fixed column, so a new outcome's word must fit it.
-    assert all(len(outcome.word) <= STATE_WIDTH for outcome in Outcome)
 
 
 def test_outcome_dropped_is_exactly_imported_and_missing() -> None:

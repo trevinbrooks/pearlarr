@@ -9,11 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from pearlarr.output.console_text import STATE_WIDTH
 from pearlarr.releases import EpisodeKey
 from pearlarr.wait_types import (
     DownloadProgress,
     HandImportFile,
     LeftForHandImport,
+    Outcome,
     PendingImportState,
     TorrentStatus,
     classify_pending_import,
@@ -128,3 +130,8 @@ class TestDownloadBarReading:
         self, row: SimpleNamespace, bar: DownloadProgress
     ) -> None:
         assert download_progress_of(row) == bar
+
+
+def test_every_outcome_word_fits_the_state_column() -> None:
+    # The outcome line prints the word in a fixed column, so a new outcome's word must fit it.
+    assert all(len(outcome.word) <= STATE_WIDTH for outcome in Outcome)
