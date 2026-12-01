@@ -118,7 +118,7 @@ def _config_file(tmp_path: Path, text: str) -> Path:
 class TestDeclaredVersion:
     """Only an absent key means a file from before versioning. Anything not a non-negative int is left to validation."""
 
-    def test_version_shapes(self) -> None:
+    def test_a_version_is_a_whole_number_from_zero_up_and_no_key_is_zero(self) -> None:
         assert declared_version({}) == 0
         assert declared_version({"config_version": 3}) == 3
         assert declared_version({"config_version": 0}) == 0
