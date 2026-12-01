@@ -25,7 +25,7 @@ from seadex import EntryRecord, Tracker
 from pearlarr.arr_models import ArrFiles, SonarrEpisode
 from pearlarr.arr_run_services import ArrRunServices
 from pearlarr.config import Arr
-from pearlarr.output import NeedsActionCause, ReleaseSkipped, Severity, TitleDetail
+from pearlarr.output import Accent, NeedsActionCause, ReleaseSkipped, Severity, StyledValue, TitleDetail
 from pearlarr.releases import PlacedEpisode, SeadexDict, SkipReason
 
 from .builders import (
@@ -126,13 +126,10 @@ def _missing(season: int, episode: int) -> SonarrEpisode:
     return sonarr_ep(season, episode, episode_file_id=0)
 
 
-@dataclass(frozen=True, slots=True)
-class _Detail:
-    """A line of the title's block: its label, its text, and its level."""
+def _skipped(text: str, severity: Severity = Severity.INFO) -> TitleDetail:
+    """The plan's line for a private release it skipped, at `severity`."""
 
-    label: str
-    text: str
-    severity: Severity = Severity.INFO
+    return TitleDetail("skipped", StyledValue(text, Accent.CAUTION), severity)
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,7 +155,7 @@ class _Outcome:
 
     added: tuple[str, ...] = ()
     """The groups whose release qBittorrent added."""
-    details: tuple[_Detail, ...] = ()
+    details: tuple[TitleDetail, ...] = ()
     """The title's lines: the plan's private-only notices, and its status when it has nothing to grab."""
     skips: tuple[_Skip, ...] = ()
     """Every release the grab skipped when it came to add it."""
@@ -229,7 +226,7 @@ def _outcome(
     cached = title_is_cached(row, entry)
     return _Outcome(
         added=tuple(group_by_link[link] for link in qbit.added),
-        details=tuple(_Detail(d.label, d.value.text, d.severity) for d in recording.of_type(TitleDetail)),
+        details=tuple(recording.of_type(TitleDetail)),
         skips=tuple(_Skip(skip.group, skip.reason) for skip in recording.of_type(ReleaseSkipped)),
         needs_action=tuple(_Row(r.group, r.reason, r.cause) for r in services.state.stats.needs_action),
         cached=cached,
@@ -246,7 +243,7 @@ class TestTheArrHasNoCopyOfTheTitle:
         outcome = _outcome(entry, _sonarr(_missing(1, 1)), private_releases="warn")
 
         assert outcome == _Outcome(
-            details=(_Detail("skipped", f"Priv {PLAIN_NOTICE}", Severity.WARNING),),
+            details=(_skipped(f"Priv {PLAIN_NOTICE}", Severity.WARNING),),
             needs_action=(_Row("Priv", PLAIN_ROW, NeedsActionCause.PRIVATE_ONLY),),
         )
 
@@ -258,9 +255,19 @@ class TestTheArrHasNoCopyOfTheTitle:
 
         assert outcome == _Outcome(
             added=("Fall",),
-            details=(_Detail("skipped", "Priv private-only; falling back to Fall"),),
+            details=(_skipped("Priv private-only; falling back to Fall"),),
             cached=True,
             fallback_marker=True,
+        )
+
+    def test_two_private_groups_releases_of_one_episode_share_a_line_and_a_row(self) -> None:
+        entry = _entry(_private("PrivA", "S01E01", size=999), _private("PrivB", "S01E01", size=888))
+
+        outcome = _outcome(entry, _sonarr(_missing(1, 1)), private_releases="warn")
+
+        assert outcome == _Outcome(
+            details=(_skipped(f"PrivA, PrivB {PLAIN_NOTICE}", Severity.WARNING),),
+            needs_action=(_Row("PrivA, PrivB", PLAIN_ROW, NeedsActionCause.PRIVATE_ONLY),),
         )
 
     @pytest.mark.parametrize(
@@ -311,7 +318,9 @@ class TestTheArrHasACopyOfThePrivateRelease:
 
         outcome = _outcome(entry, library, private_releases="fallback")
 
-        assert outcome == _Outcome(details=(_Detail("status", "up to date"),), cached=True)
+        assert outcome == _Outcome(
+            details=(TitleDetail("status", StyledValue("up to date", Accent.NOTE)),), cached=True
+        )
 
     @pytest.mark.parametrize(
         "library",
@@ -328,7 +337,7 @@ class TestTheArrHasACopyOfThePrivateRelease:
         outcome = _outcome(entry, library, private_releases="fallback")
 
         assert outcome == _Outcome(
-            details=(_Detail("skipped", f"Priv {OUTDATED_NOTICE}", Severity.WARNING),),
+            details=(_skipped(f"Priv {OUTDATED_NOTICE}", Severity.WARNING),),
             needs_action=(_Row("Priv", OUTDATED_ROW, NeedsActionCause.PRIVATE_ONLY_OUTDATED),),
         )
 
@@ -339,7 +348,7 @@ class TestTheArrHasACopyOfThePrivateRelease:
         outcome = _outcome(entry, _sonarr(sonarr_ep(1, 1, size=100, release_group="Priv")), private_releases="warn")
 
         assert outcome == _Outcome(
-            details=(_Detail("skipped", f"Priv {PLAIN_NOTICE}", Severity.WARNING),),
+            details=(_skipped(f"Priv {PLAIN_NOTICE}", Severity.WARNING),),
             needs_action=(_Row("Priv", PLAIN_ROW, NeedsActionCause.PRIVATE_ONLY),),
         )
 
@@ -360,7 +369,7 @@ class TestTheArrHasACopyOfThePrivateRelease:
 
         assert outcome == _Outcome(
             added=("Pub",),
-            details=(_Detail("skipped", "Priv private-only; grabbing public release Pub instead"),),
+            details=(_skipped("Priv private-only; grabbing public release Pub instead"),),
             cached=True,
         )
 
@@ -379,8 +388,8 @@ class TestTheArrHasACopyOfThePrivateRelease:
         assert outcome == _Outcome(
             added=("PubA",),
             details=(
-                _Detail("skipped", "PrivA private-only; grabbing public release PubA instead"),
-                _Detail("skipped", f"PrivB {PLAIN_NOTICE}", Severity.WARNING),
+                _skipped("PrivA private-only; grabbing public release PubA instead"),
+                _skipped(f"PrivB {PLAIN_NOTICE}", Severity.WARNING),
             ),
             needs_action=(_Row("PrivB", NO_FALLBACK_ROW, NeedsActionCause.PRIVATE_ONLY_NO_FALLBACK),),
         )
