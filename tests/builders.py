@@ -23,12 +23,11 @@ from pearlarr.anibridge import NO_ALIASES, SpecialAliases
 from pearlarr.anilist_client import MAX_RETRIES, AniListAnswers, AniListBody, AniListClient
 from pearlarr.anilist_gateway import AniListGateway
 from pearlarr.arr_activity import format_history_date
-from pearlarr.arr_categories import _CATEGORY_FIELDS, ArrCategoryResolver, CategorySources, _read_clients
+from pearlarr.arr_categories import ArrCategoryResolver, CategorySources
 from pearlarr.arr_http import ArrHttp
 from pearlarr.arr_models import (
     ArrFiles,
     ArrItem,
-    DownloadClientRecord,
     HistoryRecord,
     ManualImportCandidate,
     MatchedEpisode,
@@ -689,29 +688,22 @@ def make_categories(
 
 def make_fetched_categories(
     config: AppConfig | None = None,
-    arr: Arr = Arr.SONARR,
     *,
     grab: str | None,
     post_import: str | None,
-    qbit: qbittorrentapi.Client | None = None,
+    qbit: qbittorrentapi.Client,
 ) -> ArrCategoryResolver:
-    """A resolver seeded as if its one live fetch already returned one client with `(grab, post_import)`.
+    """A Sonarr resolver whose arr lists one qBittorrent client with `(grab, post_import)`, None for a blank one.
 
-    Pokes the resolver's private `_fetched` state directly, with the production read of that one client.
-    `qbit` is the qBittorrent stub its torrent and settings reads go to. Without one it reads neither.
+    The resolver reads that list at its first question, as a run's does. `qbit` is the qBittorrent stub its
+    torrent and settings reads go to.
     """
 
+    clients = [download_client_json(sonarr_client_fields(grab or "", post_import or ""))]
+    sonarr = httpx.Client(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=clients)))
+    http = ArrHttp.bind(client=sonarr, url="http://arr.test", api_key="testkey", label="Sonarr")
     config = config or AppConfig()
-    sources = None
-    if qbit is not None:
-        # Never fetched through: the read is seeded below.
-        http = ArrHttp.bind(client=httpx.Client(), url="http://arr.test", api_key="testkey", label=arr.capitalize())
-        sources = CategorySources(http, qbit)
-    resolver = ArrCategoryResolver(arr, config.for_arr(arr), sources)
-    names = _CATEGORY_FIELDS[arr]
-    fields = [{"name": names.grab, "value": grab or ""}, {"name": names.post_import, "value": post_import or ""}]
-    resolver._fetched = _read_clients(arr, [DownloadClientRecord.model_validate(download_client_json(fields))])
-    return resolver
+    return ArrCategoryResolver(Arr.SONARR, config.for_arr(Arr.SONARR), CategorySources(http, qbit))
 
 
 def download_client_json(
