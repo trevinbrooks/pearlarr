@@ -548,15 +548,12 @@ class TestWhereALineSaysItIs:
                 'run during="Fetching SeaDex entries"\n',
                 id="inside-a-boot-step",
             ),
+            # A scheduled process told to stop while it sleeps between runs.
             pytest.param(
-                (),
-                Diagnostic(
-                    severity=Severity.CRITICAL,
-                    message="Invalid log level 'VERBOSE' - defaulting to 'INFO'",
-                    origin="Pearlarr",
-                ),
-                f"{_TS} CRITICAL [Pearlarr] Invalid log level 'VERBOSE' - defaulting to 'INFO'\n",
-                id="before-anything-opens",
+                (*_SONARR_SCAN_DONE, ArrRunFinished(arr=Arr.SONARR)),
+                Diagnostic(severity=Severity.INFO, message="Received SIGTERM - exiting", origin="Pearlarr"),
+                f"{_TS} INFO [Pearlarr] Received SIGTERM - exiting\n",
+                id="between-runs",
             ),
             # A fact posted on a title after it closed comes back as a note that names the title itself.
             pytest.param(
@@ -843,29 +840,19 @@ class TestTheLogFile:
             ),
         }
 
-    def test_a_line_written_before_the_first_run_joins_the_last_log_in_one_backup(self, tmp_path: Path) -> None:
-        # The log file is set up before the run begins, and a bad level is reported in between.
+    def test_a_line_written_before_the_first_run_is_added_to_the_last_runs_log(self, tmp_path: Path) -> None:
+        # The log file is set up before the first run begins. Told to stop in between, the process says so and exits.
         log = tmp_path / "Pearlarr.log"
         log.write_text("an earlier run\n", encoding="utf-8")
         renderer = FileLogRenderer(str(tmp_path))
 
         renderer.handle(
-            Diagnostic(
-                severity=Severity.CRITICAL,
-                message="Invalid log level 'VERBOSE' - defaulting to 'INFO'",
-                origin="Pearlarr",
-            ),
-            _EPOCH,
+            Diagnostic(severity=Severity.INFO, message="Received SIGTERM - exiting", origin="Pearlarr"), _EPOCH
         )
-        _pin_mtime(log, datetime(2026, 1, 1, 10, 0, 0))
-        _scheduled_run(renderer, 1)
         renderer.close()
 
         assert _log_folder(tmp_path) == {
-            "Pearlarr.log": f"{_TS} INFO [run] scheduled run started number=1\n",
-            "Pearlarr.log.2026-01-01_100000": (
-                f"an earlier run\n{_TS} CRITICAL [Pearlarr] Invalid log level 'VERBOSE' - defaulting to 'INFO'\n"
-            ),
+            "Pearlarr.log": f"an earlier run\n{_TS} INFO [Pearlarr] Received SIGTERM - exiting\n",
         }
 
     @pytest.mark.parametrize(
