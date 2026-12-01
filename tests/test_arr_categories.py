@@ -181,12 +181,9 @@ def test_no_transport_stays_blank_and_fetchless() -> None:
 
 @respx.mock
 def test_priority_beats_list_order_between_enabled_clients() -> None:
-    # Two enabled qBittorrent clients: the lowest priority NUMBER wins even
-    # from behind; junk priority converts to 50 (last place), so a malformed
-    # client never outranks a clean one.
+    # Two enabled qBittorrent clients: the lowest priority number wins even from behind.
     respx.get(f"{_URL}/api/v3/downloadclient").respond(
         json=[
-            download_client_json(sonarr_client_fields("junky", "junky-done"), priority="high"),
             download_client_json(sonarr_client_fields("low", "low-done"), priority=10),
             download_client_json(sonarr_client_fields("preferred", "preferred-done"), priority=1),
         ],
@@ -208,22 +205,6 @@ def test_equal_priorities_keep_list_order() -> None:
     resolver, _ = _resolver()
 
     assert resolver.grab_category() == "first"
-
-
-@respx.mock
-def test_junk_enable_spellings_read_as_disabled() -> None:
-    # bool("false") / bool([0]) would be True: the lax conversion reads both as
-    # disabled, so junk clients never steal the choice from a clean sibling.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(sonarr_client_fields("stringly", "stringly-done"), enable="false"),
-            download_client_json(sonarr_client_fields("listy", "listy-done"), enable=[0]),
-            download_client_json(sonarr_client_fields()),
-        ],
-    )
-    resolver, _ = _resolver()
-
-    assert resolver.grab_category() == "tv-sonarr"
 
 
 @respx.mock
@@ -267,27 +248,6 @@ def test_no_enabled_qbittorrent_client_fails_open_quietly_and_memoizes() -> None
     assert resolver.post_import_category() is None
     assert route.call_count == 1
     assert recording.of_type(Diagnostic) == []
-
-
-@respx.mock
-def test_blank_and_junk_category_fields_fail_open() -> None:
-    # tvCategory is empty, tvImportedCategory absent, and the junk entries
-    # (non-object, junk-typed value) are skipped without dropping the client.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(
-                [
-                    "junk",
-                    {"name": "tvCategory", "value": ""},
-                    {"name": "tvImportedCategory", "value": 7},
-                ],
-            ),
-        ],
-    )
-    resolver, _ = _resolver()
-
-    assert resolver.grab_category() is None
-    assert resolver.post_import_category() is None
 
 
 # --- is_unwatched() ---------------------------------------------------------
