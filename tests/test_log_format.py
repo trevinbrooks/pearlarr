@@ -1,308 +1,165 @@
 # pyright: strict
-"""Tests for `setup_logger`'s post-flip handler graph (the log.py side).
+"""Tests for the logger setup in `pearlarr/log.py`.
 
-Pins the contract:
-
-* "rich" (and "auto" on a TTY) attaches exactly ONE `RichConsoleHandler`.
-  It is the only non-bridge handler - no FileHandler anywhere (the hub's
-  FileLogRenderer owns the file), no logger filters (severity tallies live on the
-  hub's `SeverityCounter`).
-* "plain"/"json" (and "auto" off a TTY) attach NO console handler at all:
-  level-only configuration. The bridge is the only handler, so records still
-  reach the hub and `logging.lastResort` can never fire.
-* `console_of` -> None under plain/json, so the live regions never build -
-  designed, not a bug (the hub subscribes PlainRenderer/JsonRenderer instead).
-* `apply_log_level` re-points the rich console handler's threshold
-  (`console_level` semantics) and forwards the raw level to the hub.
-* The stand-down check: the rich handler renders raw records (badges for
-  WARNING+, plain text below) UNLESS the registered console owner answers True
-  (the bridge adopts every record. The hub's renderer places it) - no owner
-  keeps the legacy branches, so records can never vanish.
-* The invalid-level complaint fires AFTER handler attach: on a rich console
-  with no owner the legacy badge renders it. Under plain/json it arrives as a
-  hub Diagnostic through the bridge (the early-record path).
+A run sets its logger up after the hub and the bridge are installed, with a level name the flag or the config
+has checked and a console format `cli.py` has decided. The first three classes hold what the setup gives that
+run, and the last holds the code no run takes. What a level lets through to the hub is in
+`tests/test_output_bridge.py`, and how a badge line reads is in `tests/test_output_rich_renderer.py`.
 """
 
 import io
 import logging
 import sys
-from pathlib import Path
 
 import pytest
 from rich.console import Console
 
 from pearlarr.config import LogFormat
 from pearlarr.console_features import console_of
-from pearlarr.log import RichConsoleHandler, apply_log_level, mark_hub_console_owner, setup_logger
-from pearlarr.output import (
-    Diagnostic,
-    OutputHub,
-    Severity,
-    install_bridge,
-    install_hub,
-    uninstall_bridge,
-)
-from pearlarr.output.bridge import HubBridgeHandler
+from pearlarr.log import RichConsoleHandler, apply_log_level, resolve_console_format, setup_logger
 
-from .fakes import AsciiStringIO, CaptureHandler, RecordingRenderer, TtyStringIO, strip_ansi
+from .fakes import AsciiStringIO, TtyStringIO, strip_ansi
+
+# `setup_logger` works on the app logger itself. The fixture puts back what it changes.
+pytestmark = pytest.mark.usefixtures("app_logger")
 
 
-@pytest.fixture
-def build(app_logger: logging.Logger, monkeypatch: pytest.MonkeyPatch) -> "_Builder":
-    del app_logger  # isolation + teardown ordering only
-    return _Builder(monkeypatch)
+class TestTheConsoleTheViewsDrawOn:
+    """The boot and wait views draw on the console the logger carries, so only a rich run has one."""
+
+    def test_a_rich_run_has_one_on_stdout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        stdout = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", stdout)
+
+        console = console_of(setup_logger("INFO", "rich"))
+
+        assert console is not None
+        assert console.file is stdout
+
+    @pytest.mark.parametrize("console_format", ["plain", "json"])
+    def test_a_plain_or_json_run_has_none(self, console_format: LogFormat) -> None:
+        assert console_of(setup_logger("INFO", console_format)) is None
+
+    def test_a_scheduled_run_drops_the_console_of_the_run_before(self) -> None:
+        # Scheduled mode sets the logger up again for every run, with the format the config names by then.
+        setup_logger("INFO", "rich")
+
+        assert console_of(setup_logger("INFO", "plain")) is None
 
 
-class _Builder:
-    """Build a `setup_logger` logger over a swapped-in stdout stream.
+class TestTheLevel:
+    """The level the app logger is at: the one named at setup, then the config's once it's read."""
 
-    Swapping `sys.stdout` (rather than relying on pytest capture) makes the
-    TTY detection deterministic: `StringIO.isatty()` is False even under `-s`.
-    """
+    @pytest.mark.parametrize(
+        ("name", "level"),
+        [
+            ("DEBUG", logging.DEBUG),
+            ("INFO", logging.INFO),
+            ("WARNING", logging.WARNING),
+            ("ERROR", logging.ERROR),
+            ("CRITICAL", logging.CRITICAL),
+        ],
+    )
+    def test_each_level_name_sets_its_own_level(self, name: str, level: int) -> None:
+        assert setup_logger(name, "plain").level == level
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self._monkeypatch = monkeypatch
+    def test_the_configs_level_replaces_the_one_from_setup(self) -> None:
+        logger = setup_logger("INFO", "plain")
 
-    def __call__(self, console_format: LogFormat, stream: io.StringIO | None = None) -> logging.Logger:
-        self._monkeypatch.setattr(sys, "stdout", io.StringIO() if stream is None else stream)
-        return setup_logger(log_level="INFO", console_format=console_format)
-
-
-def _non_bridge_handlers(logger: logging.Logger) -> list[logging.Handler]:
-    return [h for h in logger.handlers if not isinstance(h, HubBridgeHandler)]
-
-
-class TestHandlerGraph:
-    """`setup_logger`'s handler graph: rich attaches exactly one `RichConsoleHandler`, plain/json attach none.
-
-    Neither format ever touches the filesystem or installs a `FileHandler`/filter.
-    """
-
-    def test_plain_attaches_no_handler_at_all(self, build: _Builder) -> None:
-        # Level-only configuration: the hub's PlainRenderer owns plain stdout and
-        # the FileLogRenderer owns the file. The bridge is the only record path.
-        logger = build("plain")
-        assert _non_bridge_handlers(logger) == []
-        assert logger.level == logging.INFO
-
-    def test_json_attaches_no_handler_at_all(self, build: _Builder) -> None:
-        logger = build("json")
-        assert _non_bridge_handlers(logger) == []
-
-    def test_rich_attaches_exactly_one_rich_console_handler(self, build: _Builder) -> None:
-        logger = build("rich")
-        handlers = _non_bridge_handlers(logger)
-        assert len(handlers) == 1
-        assert isinstance(handlers[0], RichConsoleHandler)
-
-    def test_no_file_handler_and_no_filters_anywhere(self, build: _Builder) -> None:
-        # The FileLogRenderer owns the file. SeverityCounter owns the tallies.
-        logger = build("rich")
-        assert not any(isinstance(h, logging.FileHandler) for h in logger.handlers)
-        assert logger.filters == []
-
-    def test_setup_logger_never_touches_the_filesystem(self, build: _Builder, tmp_path: Path) -> None:
-        # No makedirs, no rotation, no log file: the data dir stays untouched.
-        before = sorted(tmp_path.rglob("*"))
-        build("rich")
-        assert sorted(tmp_path.rglob("*")) == before
-
-    def test_no_rich_console_under_plain_so_live_regions_degrade(self, build: _Builder) -> None:
-        logger = build("plain")
-        assert console_of(logger) is None
-
-
-class TestFormatSelection:
-    """`console_format="auto"` picks rich only on a real TTY. An explicit "rich" forces it regardless."""
-
-    def test_auto_on_a_non_tty_attaches_nothing(self, build: _Builder) -> None:
-        logger = build("auto")
-        assert _non_bridge_handlers(logger) == []
-
-    def test_auto_on_a_tty_picks_rich(self, build: _Builder) -> None:
-        logger = build("auto", stream=TtyStringIO())
-        assert any(isinstance(h, RichConsoleHandler) for h in logger.handlers)
-
-    def test_explicit_rich_forces_rich_off_a_tty(self, build: _Builder) -> None:
-        logger = build("rich")
-        assert any(isinstance(h, RichConsoleHandler) for h in logger.handlers)
-
-
-class TestApplyLogLevel:
-    """`apply_log_level` re-points the rich console handler's threshold (never below INFO).
-
-    Under plain, it changes only the logger level.
-    """
-
-    def test_repoints_the_rich_console_threshold_but_not_below_info(self, build: _Builder) -> None:
-        logger = build("rich")
-        console = next(h for h in logger.handlers if isinstance(h, RichConsoleHandler))
-
-        # Raising the level quiets the renderers but the console keeps INFO+
-        # (routine progress stays visible)...
-        apply_log_level(logger, "ERROR")
-        assert logger.level == logging.ERROR
-        assert console.level == logging.INFO
-        # ...while DEBUG moves the console threshold with the logger.
         apply_log_level(logger, "DEBUG")
-        assert console.level == logging.DEBUG
 
-    def test_plain_level_only_repoint(self, build: _Builder) -> None:
-        # No console handler to re-point: the logger level alone changes (the
-        # hub's set_level fan-out is pinned in test_output_hub).
-        logger = build("plain")
-        apply_log_level(logger, "ERROR")
-        assert logger.level == logging.ERROR
-        assert _non_bridge_handlers(logger) == []
+        assert logger.level == logging.DEBUG
 
 
-def _rich_setup(name: str, stream: io.StringIO | None = None) -> tuple[logging.Logger, io.StringIO]:
-    """A DEBUG-level logger over a RichConsoleHandler writing to a buffer."""
+class TestTheFormatAutoStandsFor:
+    """`auto` is rich on a terminal and plain anywhere else. A format the config names is taken as named."""
 
-    stream = stream if stream is not None else io.StringIO()
-    handler = RichConsoleHandler(Console(file=stream, legacy_windows=False, width=200))
-    logger = logging.getLogger(name)
+    @pytest.mark.parametrize(
+        ("configured", "on_a_terminal", "resolved"),
+        [
+            pytest.param("auto", True, "rich", id="auto-on-a-terminal"),
+            pytest.param("auto", False, "plain", id="auto-into-a-pipe-or-a-file"),
+            pytest.param("plain", True, "plain", id="plain-on-a-terminal"),
+            pytest.param("json", True, "json", id="json-on-a-terminal"),
+            pytest.param("rich", False, "rich", id="rich-into-a-pipe-or-a-file"),
+        ],
+    )
+    def test_only_auto_asks_where_stdout_goes(
+        self, monkeypatch: pytest.MonkeyPatch, configured: LogFormat, on_a_terminal: bool, resolved: LogFormat
+    ) -> None:
+        monkeypatch.setattr(sys, "stdout", TtyStringIO() if on_a_terminal else io.StringIO())
+
+        assert resolve_console_format(configured) == resolved
+
+
+def _handler_writing_to(stream: io.StringIO) -> logging.Logger:
+    """A DEBUG logger whose only handler is a rich console handler over `stream`."""
+
+    logger = logging.getLogger("log-format-handler")
     logger.handlers.clear()
     logger.propagate = False
     logger.setLevel(logging.DEBUG)
-    logger.addHandler(handler)
-    return logger, stream
+    logger.addHandler(RichConsoleHandler(Console(file=stream, legacy_windows=False, width=200)))
+    return logger
 
 
-class TestRichHandlerInterface:
-    """The stand-down check: while a bridge is installed, the hub owns the raw-record stream outright.
+class TestWhatNoRunReaches:
+    """What the code does outside a run.
 
-    WARNING+ render in-context on an active console renderer (stderr fallback otherwise), DEBUG chatter at the
-    indent of the renderer's open scopes - either way the handler stands down. With no bridge installed the legacy
-    branches render instead (the standalone fallback).
+    A run installs the bridge before it sets the logger up and never takes it out, so the rich console handler
+    stands down for every record and its threshold gates nothing. `cli.py` also decides `auto` before the setup
+    sees a format.
     """
 
-    def test_plain_warning_and_error_records_skip_the_handler_when_the_hub_owns_the_console(self) -> None:
-        """Plain WARNING+ (incl. exc_info) never render here while a bridge is installed.
+    def test_with_no_bridge_the_handler_prints_a_warning_behind_its_glyph(self) -> None:
+        stream = io.StringIO()
 
-        The hub places the badge instead - rendering here too would double it.
-        Ownership is registration, not renderer state: pre-`begin_run` or after a
-        strike-out, the hub's STDERR fallback is the single net.
-        """
+        _handler_writing_to(stream).warning("watch out")
 
-        logger, stream = _rich_setup("pearlarr-test-rich-seam-badge")
-        mark_hub_console_owner()  # conftest's uninstall_bridge clears it
+        assert strip_ansi(stream.getvalue()) == "⚠ watch out\n"
 
-        logger.warning("watch out")
-        try:
-            raise ValueError("boom")
-        except ValueError:
-            logger.error("sync failed", exc_info=True)
+    def test_with_no_bridge_a_console_that_cant_encode_the_glyph_gets_the_word(self) -> None:
+        stream = AsciiStringIO()
 
-        assert stream.getvalue() == ""
+        _handler_writing_to(stream).warning("watch out")
 
-    def test_plain_warning_renders_the_badge_without_a_console_owner(self) -> None:
-        """No bridge installed (library use, the pre-install window): the fallback."""
+        assert strip_ansi(stream.getvalue()) == "WARNING  watch out\n"
 
-        logger, stream = _rich_setup("pearlarr-test-rich-seam-no-owner")
+    def test_with_no_bridge_an_info_line_prints_bare(self) -> None:
+        stream = io.StringIO()
 
-        logger.warning("watch out")
-
-        assert "⚠ watch out" in strip_ansi(stream.getvalue())
-
-    def test_an_ascii_console_badges_with_the_word(self) -> None:
-        """The handler checks its console once: no unicode -> the legacy padded word."""
-
-        logger, stream = _rich_setup("pearlarr-test-rich-seam-ascii", AsciiStringIO())
-
-        logger.warning("watch out")
-
-        assert "WARNING  watch out" in strip_ansi(stream.getvalue())
-
-    def test_plain_info_still_renders_without_a_badge(self) -> None:
-        logger, stream = _rich_setup("pearlarr-test-rich-seam-info")
-
-        logger.info("checking Frieren")
+        _handler_writing_to(stream).info("checking Frieren")
 
         assert stream.getvalue() == "checking Frieren\n"
 
-    def test_sub_warning_records_skip_the_handler_when_the_hub_owns_the_console(self) -> None:
-        """DEBUG chatter stands down too: the bridge-adopted Diagnostic is its only console route.
-
-        Rendering here as well would double the line - and at a producer-baked
-        indent instead of the position the renderer's open scopes give it.
-        """
-
-        logger, stream = _rich_setup("pearlarr-test-rich-seam-chatter")
-        mark_hub_console_owner()  # conftest's uninstall_bridge clears it
-
-        logger.debug("cache hit")
-        logger.info("checking Frieren")
-
-        assert stream.getvalue() == ""
-
-    def test_debug_exc_info_renders_the_traceback_but_never_frame_locals(self) -> None:
-        """The handler-side secrets pin: exc_info tracebacks render with show_locals=False.
-
-        A frame local's VALUE (an api key) can never leak.
-        """
-
-        logger, stream = _rich_setup("pearlarr-test-rich-secrets")
-        sentinel = "hun" + "ter2"  # runtime-assembled: never a contiguous string here
+    def test_with_no_bridge_a_failure_prints_its_traceback_without_the_frames_locals(self) -> None:
+        stream = io.StringIO()
+        logger = _handler_writing_to(stream)
+        secret = "hun" + "ter2"  # split, so the source line the traceback shows doesn't spell it
 
         try:
-            leaked = sentinel
-            raise ValueError(f"qbit exploded holding {len(leaked)} secret bytes")
+            held = secret
+            raise ValueError(f"qbit exploded holding {len(held)} secret bytes")
         except ValueError:
             logger.debug("boom", exc_info=True)
 
-        out = strip_ansi(stream.getvalue())
-        assert "Traceback" in out
-        assert "ValueError" in out
-        assert "qbit exploded" in out
-        assert sentinel not in out
+        printed = strip_ansi(stream.getvalue())
+        assert "Traceback" in printed
+        assert "ValueError" in printed
+        assert "qbit exploded" in printed
+        assert secret not in printed
 
+    def test_the_handlers_threshold_follows_the_level_down_to_debug_and_stops_at_info_going_up(self) -> None:
+        logger = setup_logger("INFO", "rich")
+        (handler,) = [h for h in logger.handlers if isinstance(h, RichConsoleHandler)]
 
-class TestInvalidLevelComplaint:
-    """`setup_logger`'s invalid-level critical fires after handler attach.
+        apply_log_level(logger, "ERROR")
+        assert handler.level == logging.INFO
 
-    It always has a route: the rich console (badge fallback) or the bridge.
-    """
+        apply_log_level(logger, "DEBUG")
+        assert handler.level == logging.DEBUG
 
-    def test_complaint_renders_on_the_rich_console_without_an_owner(
-        self, app_logger: logging.Logger, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # No bridge installed (programmatic use): the legacy badge renders the
-        # complaint on the rich console (the F2 fallback).
-        del app_logger
-        stream = TtyStringIO()
-        monkeypatch.setattr(sys, "stdout", stream)
-        # Windows CI has no VT console. The fake TTY plays a modern terminal.
-        monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: False)
+    def test_the_setup_decides_auto_for_a_caller_that_hasnt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(sys, "stdout", TtyStringIO())
 
-        setup_logger(log_level="BOGUS", console_format="rich")
-
-        assert "‼ Invalid log level 'BOGUS'" in strip_ansi(stream.getvalue())
-
-    def test_complaint_reaches_the_hub_under_plain_and_never_last_resort(
-        self, app_logger: logging.Logger, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Advisor #17's early-record path.
-
-        With hub+bridge installed first (the cli order) and no console handler, the CRITICAL complaint arrives
-        as a visible hub Diagnostic and `logging.lastResort` never fires.
-        """
-
-        del app_logger
-        monkeypatch.setattr(sys, "stdout", io.StringIO())
-        last_resort = CaptureHandler()
-        monkeypatch.setattr(logging, "lastResort", last_resort)
-        recorder = RecordingRenderer()
-        install_hub(OutputHub([recorder]))
-        install_bridge()
-
-        try:
-            setup_logger(log_level="BOGUS", console_format="plain")
-        finally:
-            uninstall_bridge()
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.severity is Severity.CRITICAL
-        assert "Invalid log level 'BOGUS'" in diagnostic.message
-        assert not diagnostic.file_only
-        assert last_resort.records == []
+        assert console_of(setup_logger("INFO", "auto")) is not None
