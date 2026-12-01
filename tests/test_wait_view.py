@@ -1,14 +1,9 @@
 # pyright: strict
-"""Tests for the wait-pass narrator (`wait_view`).
+"""What a wait pass reports through its view: the events each snapshot sends, the closing tally, and the view's setup.
 
-The wait pass pushes one immutable `WaitSnapshot` per poll. The view
-side is a single narrator (`HubWaitView`) that turns those pushes into
-hub events - rendering lives behind the hub (WaitRegion for the console, the
-line renderers for file/plain/json, pinned in test_output_wait_region /
-test_output_line_renderers). These pin the narrator's event grammar (lazy open,
-finished-row dedup + exact field mapping, the close tally), the `make_wait_view`
-setup (`wants_download_progress` + the progress line interval), the pure `newly_finished` helper,
-and the no-throw contract.
+A pass pushes a snapshot of its rows before its first poll, none of them polled yet, and another after each poll. Its
+rows are fixed when it starts. How the events print is for the renderers' tests (`test_output_wait_region`,
+`test_output_line_renderers`).
 """
 
 import io
@@ -33,22 +28,10 @@ from pearlarr.output import (
     WaitStarted,
 )
 from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome
-from pearlarr.wait_view import HubWaitView, WaitView, make_wait_view
+from pearlarr.wait_view import WaitView, make_wait_view
 
 from .builders import files_left_for_hand_import, make_logger
-from .fakes import CaptureHandler, install_recording_hub
-
-
-def _quiet_logger(name: str = "wait-narrator-test") -> logging.Logger:
-    logger = logging.getLogger(name)
-    logger.handlers.clear()
-    logger.propagate = False
-    logger.addHandler(logging.NullHandler())
-    return logger
-
-
-def _downloading(key: str, label: str, frac: float = 0.5) -> TorrentView:
-    return TorrentView(key=key, label=label, phase=Phase.DOWNLOADING, fraction=frac)
+from .fakes import install_recording_hub
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,67 +298,37 @@ class TestTheTally:
         ]
 
 
-# --- the narrator's event grammar ------------------------------------------------
+def test_a_ctrl_c_during_the_tally_still_closes_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The interrupt goes on up to the pass, and the wait closes on its way out. A Ctrl-C lands wherever the program is,
+    # so a stand-in for the hub puts it in the tally.
+    recording = install_recording_hub()
+
+    def interrupted_on_the_tally(event: Event) -> None:
+        if isinstance(event, WaitFinished):
+            raise KeyboardInterrupt
+        recording.emit(event)
+
+    monkeypatch.setattr("pearlarr.wait_view.emit_to_hub", interrupted_on_the_tally)
+    view = _view(WaitKind.BLOCKING)
+    view.update(_first_snapshot(FRIEREN))
+    view.update(WaitSnapshot((FRIEREN.finished(Outcome.IMPORTED),)))
+
+    with pytest.raises(KeyboardInterrupt):
+        view.close()
+
+    (opened,) = recording.of_type(ScopeOpened)
+    assert recording.events[-1] == ScopeClosed(scope=opened.scope)
 
 
-class TestHubWaitViewNarration:
-    """The narrator's hub-event grammar, pinned through a real recording hub."""
+def test_a_failure_inside_the_view_never_reaches_the_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A bug in the view must not stop the wait loop or the cache save after it. The hub never raises, so a stand-in
+    # for it that fails on everything after the wait opens plays the bug: the progress, the tally, and the close.
+    def fails_once_the_wait_is_open(event: Event) -> None:
+        if not isinstance(event, ScopeOpened | WaitStarted):
+            raise RuntimeError("a bug in the view")
 
-    @staticmethod
-    def _view(*, progress_line_s: float = 300.0, kind: WaitKind = WaitKind.BLOCKING) -> HubWaitView:
-        return HubWaitView(_quiet_logger(), progress_line_s=progress_line_s, wants_download_progress=True, kind=kind)
+    monkeypatch.setattr("pearlarr.wait_view.emit_to_hub", fails_once_the_wait_is_open)
+    view = _view(WaitKind.BLOCKING)
 
-    def test_interrupted_finish_still_closes_the_scope(self) -> None:
-        # A KeyboardInterrupt inside finish's synchronous dispatch propagates
-        # (never swallowed), but the wait scope still closes on the way out
-        # (the finally), so the WAIT scope can't leak open behind the unwind.
-        recording = install_recording_hub()
-        real_emit = recording.hub.emit
-
-        def interrupt_on_finish(event: Event) -> None:
-            if isinstance(event, WaitFinished):
-                raise KeyboardInterrupt
-            real_emit(event)
-
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr("pearlarr.wait_view.emit_to_hub", interrupt_on_finish)
-            view = self._view()
-            view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=5))
-            with pytest.raises(KeyboardInterrupt):
-                view.close()
-
-        assert recording.of_type(WaitFinished) == []
-        assert len(recording.of_type(ScopeClosed)) == 1  # the finally's fallback close
-
-
-# --- no-throw contract ---------------------------------------------------------
-
-
-class _FlakyEmit:
-    """A fake emit that starts raising after `allow` successful events."""
-
-    def __init__(self, allow: int) -> None:
-        self.calls = 0
-        self.allow = allow
-
-    def __call__(self, event: Event) -> None:
-        self.calls += 1
-        if self.calls > self.allow:
-            raise RuntimeError("hub boom")
-
-
-def test_narrator_is_total_when_emission_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    # An emission raise must become a debug no-op, never propagate (which
-    # would abort the wait pass's loop or the end-of-run cache save).
-    monkeypatch.setattr("pearlarr.wait_view.emit_to_hub", _FlakyEmit(allow=3))
-    logger = _quiet_logger("wait-narrator-boom")
-    logger.setLevel(logging.DEBUG)
-    capture = CaptureHandler()
-    logger.addHandler(capture)
-    view = HubWaitView(logger, progress_line_s=300.0, wants_download_progress=True, kind=WaitKind.BLOCKING)
-
-    view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=5))  # open+start+progress: the 3 allowed
-    view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=35))  # progress raises -> swallowed
-    view.close()  # finish raises -> swallowed (the fallback scope close too)
-
-    assert [record.levelno for record in capture.records] == [logging.DEBUG, logging.DEBUG]
+    view.update(_first_snapshot(FRIEREN))
+    view.close()
