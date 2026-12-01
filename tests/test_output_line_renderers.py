@@ -2,23 +2,22 @@
 # reportPrivateUsage is off for the skip-set pins alone: _TEXT_SKIP/_JSON_SKIP are
 # deliberately private tables, imported to pin their exact membership (as is the
 # rotation stamp format, _BACKUP_STAMP_FORMAT).
-"""Tests for the shared text grammar + text renderers (`output.line_renderers`).
+"""Tests for the lines and JSON objects the renderers write for each output event, and the log file they go to.
 
-Golden-pin the `ts LEVEL [where] message k=v` grammar (the file-log contract),
-the quoting/escape rules, scope path labels + the advisory during=
-tail, line/file byte-parity (with the file_only carve-out), per-line admission,
-the throttled "still waiting" progress line, dated-backup rotation + retention pruning +
-append-after-close, the open scopes advancing in a finally, and the one-object-per-event json shape
-(stable key order, offset-bearing time).
+A text line reads `time LEVEL [where] message key=value ...`. The console without a live display and the log file
+write the same lines. The JSON stream writes one object per event with the same facts.
 """
 
+import errno
 import io
 import json
 import logging
 import os
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import get_args, override
+from typing import Final, get_args, override
 
 import pytest
 
@@ -98,12 +97,495 @@ from .builders import files_left_for_hand_import, order_only_hand_import_files
 from .scan_goldens import SUMMARY_MINIMAL
 
 _EPOCH = 1_751_990_000.0
-_WHEN = datetime.fromtimestamp(_EPOCH)
-_TS = _WHEN.strftime("%Y-%m-%d %H:%M:%S")
+# _EPOCH as a text line writes it, and as the JSON stream writes it: local time, the JSON one with its UTC offset.
+_TS = datetime.fromtimestamp(_EPOCH).strftime("%Y-%m-%d %H:%M:%S")
+_TIME = datetime.fromtimestamp(_EPOCH).astimezone().isoformat(timespec="seconds")
 
+_BOOT = ScopeId(ScopeKind.BOOT, 1)
 _STEP = ScopeId(ScopeKind.BOOT_STEP, 1)
-_TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 2)
+_TITLE = ScopeId(ScopeKind.TITLE, 3)
 _WAIT = ScopeId(ScopeKind.WAIT, 3)
+
+_IN_A_BOOT_STEP: Final[tuple[Event, ...]] = (
+    ScopeOpened(scope=_BOOT, label="boot"),
+    BootStepStarted(scope=_STEP, label="Fetching SeaDex entries"),
+)
+_IN_A_TITLE: Final[tuple[Event, ...]] = (
+    ScanStarted(arr=Arr.SONARR, total=182),
+    ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren"),
+    ScopeOpened(scope=_TITLE, label="Frieren: Beyond Journey's End"),
+)
+# A wait pass opens under its arr once the arr's scan is done.
+_SONARR_SCAN_DONE: Final[tuple[Event, ...]] = (ScanStarted(arr=Arr.SONARR, total=182), ScanFinished(arr=Arr.SONARR))
+
+
+def _wait_pass_opens(kind: WaitKind) -> tuple[Event, ...]:
+    return (
+        ScopeOpened(scope=_WAIT, label="wait"),
+        WaitStarted(total=3, progress_line_s=300.0, kind=kind, scope=_WAIT),
+    )
+
+
+_IN_A_WAIT_PASS: Final = (*_SONARR_SCAN_DONE, *_wait_pass_opens(WaitKind.BLOCKING))
+
+
+def _written(*events: Event, after: Sequence[Event] = (), level: int = logging.INFO) -> str:
+    """What the console writes for `events`, sent after the events in `after`, at `level`."""
+
+    console = io.StringIO()
+    renderer = PlainRenderer(console)
+    renderer.set_level(level)
+    for event in after:
+        renderer.handle(event, _EPOCH)
+    start = console.tell()
+    for event in events:
+        renderer.handle(event, _EPOCH)
+    return console.getvalue()[start:]
+
+
+def _trace_of(error: Exception) -> CapturedTrace:
+    """The traceback of `error` as it is captured when it is raised."""
+
+    try:
+        raise error
+    except Exception as raised:
+        return CapturedTrace.from_exception(raised)
+
+
+def _summary_with_records() -> ArrRunSummaryReady:
+    """A Sonarr run's summary with one title grabbed and one that needs action."""
+
+    stats = ArrRunStats(checked=182, up_to_date=161, unchanged=14)
+    stats.downloading = 1
+    stats.grabbed.append(
+        GrabbedRow(
+            title="Frieren: Beyond Journey's End",
+            coverage="S01 E01-E28",
+            url="https://releases.moe/154587",
+            name="[SubsPlease] Sousou no Frieren",
+            group="SubsPlease",
+        ),
+    )
+    stats.needs_action.append(
+        NeedsActionRow(
+            title="Monogatari",
+            coverage=None,
+            group="Okay-Subs",
+            url="https://releases.moe/98765",
+            reason="private tracker",
+            cause=NeedsActionCause.PRIVATE_ONLY,
+        ),
+    )
+    return ArrRunSummaryReady(
+        ArrRunSummary(
+            arr=Arr.SONARR,
+            dry_run_note=None,
+            grabbed_count=1,
+            tally=ArrRunTally.from_stats(stats),
+            wait_mode_on=True,
+            warnings=2,
+            errors=0,
+            elapsed_s=401.0,
+            tip=NeedsActionCause.PRIVATE_ONLY,
+        ),
+    )
+
+
+class TestTheLineEachEventWrites:
+    """Each event a run sends writes one line, or a block of lines for the summary."""
+
+    def test_each_line_carries_the_time_it_was_written(self) -> None:
+        console = io.StringIO()
+        renderer = PlainRenderer(console)
+
+        renderer.handle(ScheduledRunStarted(number=2), _EPOCH)
+        renderer.handle(PearlarrStarted(version="v1.4.2", data_dir="/config"), _EPOCH + 1)
+
+        a_second_later = datetime.fromtimestamp(_EPOCH + 1).strftime("%Y-%m-%d %H:%M:%S")
+        assert console.getvalue() == (
+            f"{_TS} INFO [run] scheduled run started number=2\n"
+            f"{a_second_later} INFO [run] Pearlarr started version=v1.4.2 data_dir=/config\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("event", "line"),
+        [
+            pytest.param(
+                PearlarrStarted(version="v1.4.2", data_dir="/config"),
+                f"{_TS} INFO [run] Pearlarr started version=v1.4.2 data_dir=/config\n",
+                id="started",
+            ),
+            # Pearlarr has no version when it runs from a checkout that isn't installed.
+            pytest.param(
+                PearlarrStarted(version="", data_dir="/config"),
+                f"{_TS} INFO [run] Pearlarr started data_dir=/config\n",
+                id="started-without-a-version",
+            ),
+            pytest.param(
+                NextRunScheduled(at=datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone(timedelta(hours=-5)))),
+                f"{_TS} INFO [run] next run scheduled at=2026-01-02T03:04:05-05:00\n",
+                id="next-run",
+            ),
+            pytest.param(
+                ScanStarted(arr=Arr.SONARR, total=182),
+                f"{_TS} INFO [scan] starting arr=sonarr total=182\n",
+                id="scan",
+            ),
+            pytest.param(
+                ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren"),
+                f"{_TS} INFO [scan] item arr=sonarr index=3 total=182 name=Frieren\n",
+                id="item",
+            ),
+        ],
+    )
+    def test_a_run_event_writes_its_line(self, event: Event, line: str) -> None:
+        assert _written(event) == line
+
+    @pytest.mark.parametrize(
+        ("event", "line"),
+        [
+            pytest.param(
+                BootStepFinished(
+                    scope=_STEP,
+                    label="Fetching SeaDex entries",
+                    outcome=OutcomeKind.IMPORTED,
+                    detail="182 entries",
+                    elapsed_s=1.84,
+                ),
+                f'{_TS} INFO [boot › Fetching SeaDex entries] done outcome=ok detail="182 entries" elapsed_s=1.84\n',
+                id="done",
+            ),
+            # A step that warned stays INFO: the warning has its own line.
+            pytest.param(
+                BootStepFinished(
+                    scope=_STEP,
+                    label="Fetching SeaDex entries",
+                    outcome=OutcomeKind.LEFT,
+                    detail="unreachable",
+                    elapsed_s=10.0,
+                ),
+                f"{_TS} INFO [boot › Fetching SeaDex entries] done outcome=warned detail=unreachable elapsed_s=10.00\n",
+                id="warned",
+            ),
+            pytest.param(
+                BootStepSlow(scope=_STEP, label="Fetching SeaDex entries"),
+                f"{_TS} INFO [boot › Fetching SeaDex entries] in progress\n",
+                id="slow",
+            ),
+        ],
+    )
+    def test_a_boot_step_writes_its_line_under_the_boot(self, event: Event, line: str) -> None:
+        assert _written(event, after=_IN_A_BOOT_STEP) == line
+
+    @pytest.mark.parametrize(
+        ("event", "line"),
+        [
+            pytest.param(
+                TitleHeader(
+                    state=TitleState.CHECKING,
+                    title="Frieren: Beyond Journey's End",
+                    anilist_id=154587,
+                    coverage="S01 E01-E28",
+                    url="https://releases.moe/154587",
+                    incomplete=True,
+                    scope=_TITLE,
+                ),
+                f"{_TS} INFO [sonarr › [3/182] Frieren › title] checking "
+                f'title="Frieren: Beyond Journey\'s End" anilist_id=154587 coverage="S01 E01-E28" '
+                "link=https://releases.moe/154587 incomplete=true\n",
+                id="header",
+            ),
+            pytest.param(
+                GrabAction(
+                    status=GrabStatus.GRABBING,
+                    groups=(GroupLabel("SubsPlease"), GroupLabel("Kowo", ("Deband Recommended",))),
+                    grabbed=(ReleaseLabel("[SubsPlease] Sousou no Frieren (01-28) (1080p)", "SubsPlease"),),
+                    in_qbit=(ReleaseLabel("", "Kowo"),),
+                    waiting_to_import=True,
+                    scope=_TITLE,
+                ),
+                f"{_TS} INFO [sonarr › [3/182] Frieren › title] grabbing release waiting_to_import=true "
+                'groups="SubsPlease; Kowo [Deband Recommended]" '
+                'grabbed="[SubsPlease] Sousou no Frieren (01-28) (1080p)" in_qbittorrent=Kowo\n',
+                id="grabbing",
+            ),
+            pytest.param(
+                GrabAction(
+                    status=GrabStatus.WOULD_GRAB,
+                    groups=(GroupLabel("SubsPlease"),),
+                    grabbed=(ReleaseLabel("[SubsPlease] Sousou no Frieren (01-28) (1080p)", "SubsPlease"),),
+                    in_qbit=(),
+                    scope=_TITLE,
+                ),
+                f"{_TS} INFO [sonarr › [3/182] Frieren › title] would grab release (dry run) "
+                'groups=SubsPlease grabbed="[SubsPlease] Sousou no Frieren (01-28) (1080p)"\n',
+                id="would-grab-on-a-dry-run",
+            ),
+            pytest.param(
+                GrabAction(
+                    status=GrabStatus.ALREADY_IN_QBIT,
+                    groups=(GroupLabel("SubsPlease"),),
+                    grabbed=(),
+                    in_qbit=(ReleaseLabel("[SubsPlease] Sousou no Frieren (01-28) (1080p)", "SubsPlease"),),
+                    scope=_TITLE,
+                ),
+                f"{_TS} INFO [sonarr › [3/182] Frieren › title] release already in qBittorrent "
+                'groups=SubsPlease in_qbittorrent="[SubsPlease] Sousou no Frieren (01-28) (1080p)"\n',
+                id="already-in-qbittorrent",
+            ),
+            pytest.param(
+                ReleaseSkipped(
+                    group="Kowo",
+                    tracker="Nyaa",
+                    reason=SkipReason.PLACED_ELSEWHERE,
+                    url="https://nyaa.si/view/1693872",
+                    counts=AnotherTitlesCounts(another_titles=12, unplaced=0),
+                    scope=_TITLE,
+                ),
+                f"{_TS} WARNING [sonarr › [3/182] Frieren › title] release skipped group=Kowo tracker=Nyaa "
+                "reason=placed_elsewhere another_titles=12 unplaced=0 link=https://nyaa.si/view/1693872\n",
+                id="skipped",
+            ),
+        ],
+    )
+    def test_a_title_event_writes_its_line_under_the_title(self, event: Event, line: str) -> None:
+        assert _written(event, after=_IN_A_TITLE) == line
+
+    @pytest.mark.parametrize(
+        ("kind", "line"),
+        [
+            pytest.param(
+                WaitKind.BLOCKING, f"{_TS} INFO [sonarr › wait] waiting wait_pass=blocking total=3\n", id="blocking"
+            ),
+            pytest.param(
+                WaitKind.DEFERRED, f"{_TS} INFO [sonarr › wait] looking wait_pass=deferred total=3\n", id="deferred"
+            ),
+        ],
+    )
+    def test_a_wait_pass_writes_its_start_line_under_the_arr(self, kind: WaitKind, line: str) -> None:
+        assert _written(*_wait_pass_opens(kind), after=_SONARR_SCAN_DONE) == line
+
+    @pytest.mark.parametrize(
+        ("finished", "line"),
+        [
+            pytest.param(
+                RowFinished(
+                    label="[SubsPlease] Sousou no Frieren - 28 (1080p)",
+                    outcome=Outcome.DOWNLOAD_TIMED_OUT,
+                    files=None,
+                    waited_s=600.0,
+                    scope=_WAIT,
+                ),
+                f'{_TS} WARNING [sonarr › wait] timed out torrent="[SubsPlease] Sousou no Frieren - 28 (1080p)" '
+                "waited_s=600.00\n",
+                id="timed-out",
+            ),
+            pytest.param(
+                RowFinished(
+                    label="[Kowo] Dungeon Meshi (01-24)",
+                    outcome=Outcome.NOTHING_PLACED,
+                    files=None,
+                    waited_s=15.0,
+                    left_for_hand_import=files_left_for_hand_import(
+                        "[Kowo] Dungeon Meshi - 01.mkv", "[Kowo] Dungeon Meshi - 02.mkv"
+                    ),
+                    scope=_WAIT,
+                ),
+                f'{_TS} WARNING [sonarr › wait] unplaced torrent="[Kowo] Dungeon Meshi (01-24)" '
+                'hand_import_files="[Kowo] Dungeon Meshi - 01.mkv; [Kowo] Dungeon Meshi - 02.mkv" waited_s=15.00\n',
+                id="files-left-for-a-hand-import",
+            ),
+            pytest.param(
+                RowFinished(
+                    label="[grp] Show Ending S1",
+                    outcome=Outcome.PARTIAL,
+                    files=None,
+                    waited_s=15.0,
+                    left_for_hand_import=order_only_hand_import_files(),
+                    scope=_WAIT,
+                ),
+                f'{_TS} WARNING [sonarr › wait] partial torrent="[grp] Show Ending S1" '
+                'detail="S04 E01 is still missing in Sonarr. This torrent is numbered by the DVD order, and 2 of its '
+                "files are DVD episodes that aren't in Sonarr's list, so Pearlarr can't tell where they belong.\" "
+                'hand_import_files="DVD S07E01: [grp] Show Ending S1 - 01 [ABCD1234].mkv; '
+                'DVD S07E02: [grp] Show Ending S1 - 02 [ABCD1234].mkv" waited_s=15.00\n',
+                id="files-left-with-the-order-explained",
+            ),
+        ],
+    )
+    def test_a_finished_torrent_writes_its_outcome_line(self, finished: RowFinished, line: str) -> None:
+        assert _written(finished, after=_IN_A_WAIT_PASS) == line
+
+    def test_an_error_writes_its_traceback_under_its_line(self) -> None:
+        trace = _trace_of(RuntimeError("Sonarr closed the connection"))
+        error = Diagnostic(
+            severity=Severity.ERROR,
+            message="Auto import failed for [Kowo] Dungeon Meshi (01-24) - leaving it for a later run",
+            origin="Pearlarr",
+            trace=trace,
+        )
+
+        assert _written(error, after=_IN_A_WAIT_PASS) == (
+            f"{_TS} ERROR [Pearlarr] Auto import failed for [Kowo] Dungeon Meshi (01-24) - leaving it for a later run "
+            f"during=wait\n{trace.plain}"
+        )
+
+    def test_a_summary_writes_a_head_line_then_a_line_per_record(self) -> None:
+        assert _written(_summary_with_records()) == (
+            f"{_TS} INFO [summary] arr run complete arr=sonarr checked=182 needs_action=1 grabbed=1 "
+            "downloading=1 up_to_date=161 unchanged=14 warnings=2 errors=0 elapsed_s=401.00 tip=private_only\n"
+            f"{_TS} WARNING [summary] needs action title=Monogatari group=Okay-Subs "
+            'reason="private tracker" cause=private_only link=https://releases.moe/98765\n'
+            f'{_TS} INFO [summary] grabbed title="Frieren: Beyond Journey\'s End" coverage="S01 E01-E28" '
+            'group=SubsPlease torrent="[SubsPlease] Sousou no Frieren" link=https://releases.moe/154587\n'
+        )
+
+    def test_a_dry_run_summary_says_it_was_a_dry_run(self) -> None:
+        dry_run = ArrRunSummaryReady(replace(SUMMARY_MINIMAL.summary, dry_run_note="nothing grabbed"))
+
+        assert _written(dry_run) == (
+            f'{_TS} INFO [summary] arr run complete arr=sonarr dry_run=true note="nothing grabbed" checked=0 '
+            "needs_action=0 grabbed=0 up_to_date=0 unchanged=0 warnings=0 errors=0\n"
+        )
+
+
+class TestHowTextFromOutsideIsWritten:
+    """Text from Sonarr, trackers and config files can't break a line or reach the terminal raw."""
+
+    @pytest.mark.parametrize(
+        ("error", "written"),
+        [
+            pytest.param("Forbidden", "Forbidden", id="a-word"),
+            pytest.param("Connection refused", '"Connection refused"', id="a-space"),
+            pytest.param('tracker said "denied"', r'"tracker said \"denied\""', id="a-quote"),
+            pytest.param('{"error":"denied"}', r'"{\"error\":\"denied\"}"', id="a-quote-and-no-space"),
+            pytest.param("status=403", '"status=403"', id="an-equals-sign"),
+            pytest.param(
+                "tracker said:\nunregistered torrent", r'"tracker said:\nunregistered torrent"', id="a-newline"
+            ),
+            # An escape sequence that would retitle the terminal window.
+            pytest.param("\x1b]0;owned\x07", r"\x1b]0;owned\x07", id="a-terminal-escape"),
+        ],
+    )
+    def test_a_value_is_quoted_and_escaped_so_it_reads_as_one_value(self, error: str, written: str) -> None:
+        failed = GrabFailed(group="SubsPlease", url="https://nyaa.si/view/1693872", error=error, scope=_TITLE)
+
+        assert _written(failed, after=_IN_A_TITLE) == (
+            f"{_TS} WARNING [sonarr › [3/182] Frieren › title] grab failed group=SubsPlease "
+            f"link=https://nyaa.si/view/1693872 error={written}\n"
+        )
+
+    def test_a_newline_in_a_message_is_escaped_so_the_line_stays_whole(self) -> None:
+        invalid_config = Diagnostic(
+            severity=Severity.ERROR,
+            message="Invalid configuration in /config/config.yml:\n  - sonar: unknown key\n"
+            "Fix the listed keys and re-run - skipping this run",
+            origin="Pearlarr",
+        )
+
+        assert _written(invalid_config, after=(ScopeOpened(scope=_BOOT, label="boot"),)) == (
+            rf"{_TS} ERROR [Pearlarr] Invalid configuration in /config/config.yml:\n  - sonar: unknown key\n"
+            "Fix the listed keys and re-run - skipping this run during=boot\n"
+        )
+
+    def test_a_newline_in_a_title_from_sonarr_is_escaped_in_the_place(self) -> None:
+        in_the_title = (
+            ScanStarted(arr=Arr.SONARR, total=182),
+            ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren\nBeyond Journey's End"),
+            ScopeOpened(scope=_TITLE, label="Frieren: Beyond Journey's End"),
+        )
+        header = TitleHeader(state=TitleState.CHECKING, title="Frieren: Beyond Journey's End", scope=_TITLE)
+
+        assert _written(header, after=in_the_title) == (
+            rf"{_TS} INFO [sonarr › [3/182] Frieren\nBeyond Journey's End › title] checking "
+            'title="Frieren: Beyond Journey\'s End"\n'
+        )
+
+
+class _ConsoleRefusingWrites(io.StringIO):
+    """A console whose writes fail while `refusing` is set, as a full pipe refuses them for a moment."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusing = True
+
+    @override
+    def write(self, s: str, /) -> int:
+        if self.refusing:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return super().write(s)
+
+
+class TestWhereALineSaysItIs:
+    """A line names its place, and a note from no particular place says where the run was."""
+
+    @pytest.mark.parametrize(
+        ("before", "note", "line"),
+        [
+            pytest.param(
+                _IN_A_BOOT_STEP,
+                Diagnostic(
+                    severity=Severity.WARNING,
+                    message="SeaDex request failed (HTTP 503) - affected titles are not checked this run",
+                    origin="Pearlarr",
+                ),
+                f"{_TS} WARNING [Pearlarr] SeaDex request failed (HTTP 503) - affected titles are not checked this "
+                'run during="Fetching SeaDex entries"\n',
+                id="inside-a-boot-step",
+            ),
+            pytest.param(
+                (),
+                Diagnostic(
+                    severity=Severity.CRITICAL,
+                    message="Invalid log level 'VERBOSE' - defaulting to 'INFO'",
+                    origin="Pearlarr",
+                ),
+                f"{_TS} CRITICAL [Pearlarr] Invalid log level 'VERBOSE' - defaulting to 'INFO'\n",
+                id="before-anything-opens",
+            ),
+            # A fact posted on a title after it closed comes back as a note that names the title itself.
+            pytest.param(
+                (*_IN_A_TITLE, ScopeClosed(scope=_TITLE)),
+                Diagnostic(
+                    severity=Severity.WARNING,
+                    message="grab failed: SubsPlease (Connection refused) "
+                    "[after title 'Frieren: Beyond Journey's End' closed]",
+                    origin="output.late.title",
+                    placed_by=PlacedBy.HANDLE,
+                ),
+                f"{_TS} WARNING [output.late.title] grab failed: SubsPlease (Connection refused) "
+                "[after title 'Frieren: Beyond Journey's End' closed]\n",
+                id="from-a-closed-title",
+            ),
+        ],
+    )
+    def test_a_note_says_where_the_run_was_when_it_has_no_place_of_its_own(
+        self, before: tuple[Event, ...], note: Diagnostic, line: str
+    ) -> None:
+        assert _written(note, after=before) == line
+
+    def test_a_line_that_failed_to_write_still_moves_the_place(self) -> None:
+        console = _ConsoleRefusingWrites()
+        renderer = PlainRenderer(console)
+        scan, item, title_opened = _IN_A_TITLE
+        with pytest.raises(BlockingIOError):
+            renderer.handle(scan, _EPOCH)
+        with pytest.raises(BlockingIOError):
+            renderer.handle(item, _EPOCH)
+        console.refusing = False
+
+        renderer.handle(title_opened, _EPOCH)
+        renderer.handle(
+            TitleHeader(state=TitleState.CHECKING, title="Frieren: Beyond Journey's End", scope=_TITLE), _EPOCH
+        )
+
+        assert console.getvalue() == (
+            f'{_TS} INFO [sonarr › [3/182] Frieren › title] checking title="Frieren: Beyond Journey\'s End"\n'
+        )
+
+
+_WHEN = datetime.fromtimestamp(_EPOCH)
+_TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 2)
 
 
 def _format(event: Event, *events_before: Event) -> str | None:
@@ -134,279 +616,6 @@ def _open_title_scope_events() -> tuple[Event, Event, Event]:
         ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren"),
         ScopeOpened(scope=_TITLE_SCOPE, label="Frieren: Beyond Journey's End"),
     )
-
-
-# --- golden lines -----------------------------------------------------------------
-
-
-def test_pearlarr_started_line() -> None:
-    line = _format(PearlarrStarted(version="v1.0.0", data_dir="/data/pearlarr"))
-    assert line == f"{_TS} INFO [run] Pearlarr started version=v1.0.0 data_dir=/data/pearlarr"
-
-
-def test_pearlarr_started_omits_an_empty_version() -> None:
-    line = _format(PearlarrStarted(version="", data_dir="/data"))
-    assert line == f"{_TS} INFO [run] Pearlarr started data_dir=/data"
-
-
-def test_next_run_scheduled_at_keeps_the_offset_and_drops_microseconds() -> None:
-    # The producer emits an AWARE datetime. The serialized field must carry the
-    # UTC offset (the json "time" key's shape) and truncate to seconds.
-    at = datetime(2026, 1, 2, 3, 4, 5, 678901, tzinfo=timezone(timedelta(hours=-5)))
-    line = _format(NextRunScheduled(at=at))
-    assert line == f"{_TS} INFO [run] next run scheduled at=2026-01-02T03:04:05-05:00"
-
-
-def test_boot_step_finished_line_keeps_the_step_path() -> None:
-    finished = BootStepFinished(
-        scope=_STEP,
-        label="Reading config",
-        outcome=OutcomeKind.IMPORTED,
-        detail=None,
-        elapsed_s=0.02,
-    )
-    line = _format(
-        finished,
-        ScopeOpened(scope=ScopeId(ScopeKind.BOOT, 9), label="boot"),
-        BootStepStarted(scope=_STEP, label="Reading config"),
-    )
-    assert line == f"{_TS} INFO [boot › Reading config] done outcome=ok elapsed_s=0.02"
-
-
-def test_warned_boot_step_stays_info_with_the_warn_on_the_outcome_field() -> None:
-    # Level stays INFO for every outcome (echo/boot step line parity, a WARNING severity
-    # would double-count next to the caller's own logged warning) - the deferred
-    # state goes in outcome=warned.
-    finished = BootStepFinished(
-        scope=_STEP,
-        label="Refreshing mappings",
-        outcome=OutcomeKind.LEFT,
-        detail="SeaDex unreachable",
-        elapsed_s=3.5,
-    )
-    line = _format(finished, BootStepStarted(scope=_STEP, label="Refreshing mappings"))
-    assert line == (f'{_TS} INFO [Refreshing mappings] done outcome=warned detail="SeaDex unreachable" elapsed_s=3.50')
-
-
-def test_boot_step_slow_heads_up_line() -> None:
-    line = _format(
-        BootStepSlow(scope=_STEP, label="Refreshing mappings"),
-        ScopeOpened(scope=ScopeId(ScopeKind.BOOT, 9), label="boot"),
-        BootStepStarted(scope=_STEP, label="Refreshing mappings"),
-    )
-    assert line == f"{_TS} INFO [boot › Refreshing mappings] in progress"
-
-
-def test_scan_and_item_lines() -> None:
-    assert _format(ScanStarted(arr=Arr.SONARR, total=182)) == (f"{_TS} INFO [scan] starting arr=sonarr total=182")
-    assert _format(ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Frieren")) == (
-        f"{_TS} INFO [scan] item arr=sonarr index=3 total=182 name=Frieren"
-    )
-
-
-def test_title_header_line_reads_the_full_scope_path() -> None:
-    header = TitleHeader(
-        state=TitleState.CHECKING,
-        title="Frieren: Beyond Journey's End",
-        anilist_id=154587,
-        coverage="S01 E01-E28",
-        url="https://releases.moe/154587",
-        incomplete=True,
-        scope=_TITLE_SCOPE,
-    )
-    line = _format(header, *_open_title_scope_events())
-    assert line == (
-        f"{_TS} INFO [sonarr › [3/182] Frieren › title] checking "
-        f'title="Frieren: Beyond Journey\'s End" anilist_id=154587 coverage="S01 E01-E28" '
-        f"link=https://releases.moe/154587 incomplete=true"
-    )
-
-
-def test_grab_action_line_joins_groups_and_names_the_qbittorrent_side() -> None:
-    action = GrabAction(
-        status=GrabStatus.GRABBING,
-        groups=(GroupLabel("SubsPlease", ("dual audio",)), GroupLabel("Kowo")),
-        grabbed=(ReleaseLabel("[SubsPlease] Sousou no Frieren", "SubsPlease"),),
-        in_qbit=(ReleaseLabel("", "Kowo"),),
-        scope=_TITLE_SCOPE,
-    )
-    line = _format(action, *_open_title_scope_events())
-    assert line == (
-        f"{_TS} INFO [sonarr › [3/182] Frieren › title] grabbing release "
-        f'groups="SubsPlease [dual audio]; Kowo" grabbed="[SubsPlease] Sousou no Frieren" in_qbittorrent=Kowo'
-    )
-
-
-def test_release_skipped_line_carries_its_counts() -> None:
-    skipped = ReleaseSkipped(
-        group="G",
-        tracker="Nyaa",
-        reason=SkipReason.PLACED_ELSEWHERE,
-        url="https://x",
-        counts=AnotherTitlesCounts(another_titles=12, unplaced=0),
-        scope=_TITLE_SCOPE,
-    )
-    line = _format(skipped, *_open_title_scope_events())
-    assert line == (
-        f"{_TS} WARNING [sonarr › [3/182] Frieren › title] release skipped "
-        "group=G tracker=Nyaa reason=placed_elsewhere another_titles=12 unplaced=0 link=https://x"
-    )
-
-
-def test_grab_failed_line_escapes_embedded_quotes() -> None:
-    failed = GrabFailed(group="G", url="https://x", error='tracker said "denied"', scope=_TITLE_SCOPE)
-    line = _format(failed, *_open_title_scope_events())
-    assert line == (
-        f"{_TS} WARNING [sonarr › [3/182] Frieren › title] grab failed "
-        f'group=G link=https://x error="tracker said \\"denied\\""'
-    )
-
-
-def test_multi_line_messages_and_field_values_stay_one_line() -> None:
-    diag = Diagnostic(severity=Severity.WARNING, message="line one\nline two", origin="app")
-    assert _format(diag) == f"{_TS} WARNING [app] line one\\nline two"
-
-    failed = GrabFailed(group="G", url="u", error='said "no"\r\nthen hung up')
-    assert _format(failed) == (
-        f'{_TS} WARNING [title] grab failed group=G link=u error="said \\"no\\"\\r\\nthen hung up"'
-    )
-
-
-@pytest.mark.parametrize(
-    ("kind", "words"),
-    [(WaitKind.BLOCKING, "waiting wait_pass=blocking"), (WaitKind.DEFERRED, "looking wait_pass=deferred")],
-)
-def test_wait_start_lines_word_and_mark_the_pass_kind(kind: WaitKind, words: str) -> None:
-    context = (ScanStarted(arr=Arr.SONARR, total=182), ScopeOpened(scope=_WAIT, label="wait"))
-    assert _format(WaitStarted(total=4, progress_line_s=300.0, kind=kind, scope=_WAIT), *context) == (
-        f"{_TS} INFO [sonarr › wait] {words} total=4"
-    )
-
-
-def test_outcome_lines_carry_the_wait_scope_path() -> None:
-    context = (ScanStarted(arr=Arr.SONARR, total=182), ScopeOpened(scope=_WAIT, label="wait"))
-    row_finished = RowFinished(
-        label="Sousou no Frieren",
-        outcome=Outcome.DOWNLOAD_TIMED_OUT,
-        files=None,
-        waited_s=600.0,
-        scope=_WAIT,
-    )
-    assert _format(row_finished, *context) == (
-        f'{_TS} WARNING [sonarr › wait] timed out torrent="Sousou no Frieren" waited_s=600.00'
-    )
-
-
-def test_unmatched_outcome_line_names_the_files() -> None:
-    # The names go on the structured line as one joined string, the run-event field policy, only on this outcome.
-    context = (ScanStarted(arr=Arr.SONARR, total=182), ScopeOpened(scope=_WAIT, label="wait"))
-    row_finished = RowFinished(
-        label="Demo Batch",
-        outcome=Outcome.NOTHING_PLACED,
-        files=None,
-        waited_s=15.0,
-        left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv"),
-        scope=_WAIT,
-    )
-    assert _format(row_finished, *context) == (
-        f'{_TS} WARNING [sonarr › wait] unplaced torrent="Demo Batch" hand_import_files="a.mkv; b.mkv" waited_s=15.00'
-    )
-
-
-def test_partial_outcome_line_names_the_files_left_for_a_hand_import() -> None:
-    context = (ScanStarted(arr=Arr.SONARR, total=182), ScopeOpened(scope=_WAIT, label="wait"))
-    row_finished = RowFinished(
-        label="Demo Batch",
-        outcome=Outcome.PARTIAL,
-        files=None,
-        waited_s=15.0,
-        left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv"),
-        scope=_WAIT,
-    )
-    assert _format(row_finished, *context) == (
-        f'{_TS} WARNING [sonarr › wait] partial torrent="Demo Batch" hand_import_files="a.mkv; b.mkv" waited_s=15.00'
-    )
-
-
-def test_order_only_outcome_line_says_why_and_keys_each_file() -> None:
-    context = (ScanStarted(arr=Arr.SONARR, total=182), ScopeOpened(scope=_WAIT, label="wait"))
-    row_finished = RowFinished(
-        label="Demo Batch",
-        outcome=Outcome.PARTIAL,
-        files=None,
-        waited_s=15.0,
-        left_for_hand_import=order_only_hand_import_files(),
-        scope=_WAIT,
-    )
-    assert _format(row_finished, *context) == (
-        f'{_TS} WARNING [sonarr › wait] partial torrent="Demo Batch" '
-        'detail="S04 E01 is still missing in Sonarr. This torrent is numbered by the DVD order, and 2 of its files are '
-        "DVD episodes that aren't in Sonarr's list, so Pearlarr can't tell where they belong.\" "
-        'hand_import_files="DVD S07E01: [grp] Show Ending S1 - 01 [ABCD1234].mkv; '
-        'DVD S07E02: [grp] Show Ending S1 - 02 [ABCD1234].mkv" waited_s=15.00'
-    )
-
-
-def test_ambient_diagnostic_admits_its_position_guess() -> None:
-    diag = Diagnostic(
-        severity=Severity.WARNING,
-        message="Config file /x/config.yml is readable by other users - chmod 600 /x/config.yml",
-        origin="config",
-    )
-    line = _format(
-        diag,
-        ScopeOpened(scope=ScopeId(ScopeKind.BOOT, 9), label="boot"),
-        BootStepStarted(scope=_STEP, label="Reading config"),
-    )
-    assert line == (
-        f"{_TS} WARNING [config] Config file /x/config.yml is readable by other users - "
-        f'chmod 600 /x/config.yml during="Reading config"'
-    )
-
-
-def test_top_level_diagnostic_has_no_during_tail() -> None:
-    line = _format(Diagnostic(severity=Severity.ERROR, message="boom", origin="runlock"))
-    assert line == f"{_TS} ERROR [runlock] boom"
-
-
-def test_handle_demoted_diagnostic_never_claims_a_place_under_the_open_scopes() -> None:
-    diag = Diagnostic(
-        severity=Severity.INFO,
-        message="x [after title 'T' closed]",
-        origin="output.late.title",
-        placed_by=PlacedBy.HANDLE,
-    )
-    line = _format(diag, *_open_title_scope_events())
-    assert line == f"{_TS} INFO [output.late.title] x [after title 'T' closed]"
-
-
-def test_diagnostic_trace_appends_the_full_plain_traceback() -> None:
-    try:
-        raise ValueError("request failed")
-    except ValueError as exc:
-        trace = CapturedTrace.from_exception(exc)
-    diag = Diagnostic(severity=Severity.ERROR, message="boom", origin="app", trace=trace)
-
-    line = _format(diag)
-    assert line is not None
-    first, rest = line.split("\n", 1)
-    assert first == f"{_TS} ERROR [app] boom"
-    assert "ValueError: request failed" in rest
-
-
-def test_pure_boundaries_and_ephemerals_have_no_text_form() -> None:
-    silent: list[Event] = [
-        ScopeOpened(scope=_TITLE_SCOPE, label="x"),
-        ScopeClosed(scope=_TITLE_SCOPE),
-        BootStepStarted(scope=_STEP, label="x"),
-        ScanFinished(arr=Arr.SONARR),
-        ArrRunFinished(arr=Arr.SONARR),
-    ]
-    for event in silent:
-        assert _format(event) is None
-
-
-# --- the summary block -------------------------------------------------------------
 
 
 def _summary_ready() -> ArrRunSummaryReady:
@@ -444,29 +653,6 @@ def _summary_ready() -> ArrRunSummaryReady:
             tip=NeedsActionCause.PRIVATE_ONLY,
         ),
     )
-
-
-def test_summary_renders_one_head_line_plus_one_line_per_row() -> None:
-    text = _format(_summary_ready())
-    assert text == "\n".join(
-        [
-            (
-                f"{_TS} INFO [summary] arr run complete arr=sonarr checked=182 needs_action=1 grabbed=1 "
-                f"downloading=1 up_to_date=161 unchanged=14 warnings=2 errors=0 elapsed_s=401.00 tip=private_only"
-            ),
-            (
-                f"{_TS} WARNING [summary] needs action title=Monogatari group=Okay-Subs "
-                f'reason="private tracker" cause=private_only link=https://releases.moe/98765'
-            ),
-            (
-                f'{_TS} INFO [summary] grabbed title="Frieren: Beyond Journey\'s End" coverage="S01 E01-E28" '
-                f'group=SubsPlease torrent="[SubsPlease] Sousou no Frieren" link=https://releases.moe/154587'
-            ),
-        ],
-    )
-
-
-# --- renderers: thresholds, routing, parity, rotation ----------------------------------
 
 
 def _plain_renderer() -> tuple[PlainRenderer, io.StringIO]:
@@ -857,9 +1043,6 @@ def test_wait_progress_stays_silent_below_the_progress_line_cadence() -> None:
     assert "hidden" not in before  # DEBUG below the default INFO floor
 
 
-# --- the throttled "still waiting" progress line -------------------------------------
-
-
 def _wait_progress(elapsed: float) -> WaitProgress:
     torrents = (
         TorrentView(key="a", label="A", phase=Phase.DOWNLOADING, fraction=0.5),
@@ -948,38 +1131,6 @@ def test_progress_lines_drop_below_a_raised_threshold_but_the_cadence_advances()
     assert stream.getvalue() == ""
     plain_renderer.handle(_wait_progress(600.0), _EPOCH)
     assert "still waiting" in stream.getvalue()
-
-
-class _ExplodingStream(io.StringIO):
-    """A stream whose write raises while `armed` is set (it fakes a render bug)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.armed = True
-
-    @override
-    def write(self, s: str, /) -> int:
-        if self.armed:
-            raise RuntimeError("stream gone")
-        return super().write(s)
-
-
-def test_the_open_scopes_advance_even_when_the_write_blows_up() -> None:
-    stream = _ExplodingStream()
-    renderer = PlainRenderer(stream)
-    scan, item, opened = _open_title_scope_events()
-    with pytest.raises(RuntimeError):
-        renderer.handle(scan, _EPOCH)
-    with pytest.raises(RuntimeError):
-        renderer.handle(item, _EPOCH)
-    renderer.handle(opened, _EPOCH)  # no text form: advances the open scopes without writing
-
-    stream.armed = False
-    renderer.handle(Diagnostic(severity=Severity.WARNING, message="late", origin="app"), _EPOCH)
-    assert stream.getvalue() == (f'{_TS} WARNING [app] late during="Frieren: Beyond Journey\'s End"\n')
-
-
-# --- the json renderer ------------------------------------------------------------------
 
 
 def _json_lines(events: list[Event]) -> list[dict[str, Json]]:
@@ -1200,25 +1351,6 @@ def _exemplars() -> list[Event]:
         ),
         CacheIntegrityReported(result="ok"),
     ]
-
-
-def test_a_newline_in_a_scope_label_cannot_break_the_line_grammar() -> None:
-    """Scope path labels carry external titles (Arr/AniList).
-
-    A smuggled newline is escaped exactly like the message, so the one-line
-    grammar holds (a rendered traceback stays the sole multi-line form).
-    """
-
-    context = (
-        ScanStarted(arr=Arr.SONARR, total=1),
-        ItemStarted(arr=Arr.SONARR, index=1, total=1, title="evil\ntitle"),
-        ScopeOpened(scope=_TITLE_SCOPE, label="title"),
-    )
-    detail = TitleDetail(label="files", value=StyledValue("S01"), scope=_TITLE_SCOPE)
-    line = _format(detail, *context)
-    assert line is not None
-    assert "\n" not in line  # ONE physical line, the escape in place
-    assert "evil\\ntitle" in line
 
 
 _JSON_ENVELOPE_KEYS = frozenset(
