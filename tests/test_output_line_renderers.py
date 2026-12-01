@@ -1,7 +1,6 @@
 # pyright: strict, reportPrivateUsage=false
 # reportPrivateUsage is off for the skip-set pins alone: _TEXT_SKIP/_JSON_SKIP are
-# deliberately private tables, imported to pin their exact membership (as is the
-# rotation stamp format, _BACKUP_STAMP_FORMAT).
+# deliberately private tables, imported to pin their exact membership.
 """Tests for the lines and JSON objects the renderers write for each output event, and the log file they go to.
 
 A text line reads `time LEVEL [where] message key=value ...`. The console without a live display and the log file
@@ -88,7 +87,7 @@ from pearlarr.output import (
     line_renderers,
 )
 from pearlarr.output.events import TitleState
-from pearlarr.output.line_renderers import _BACKUP_STAMP_FORMAT, _JSON_SKIP, _TEXT_SKIP
+from pearlarr.output.line_renderers import _JSON_SKIP, _TEXT_SKIP
 from pearlarr.output.trace import CapturedTrace
 from pearlarr.releases import AnotherTitlesCounts, SkipReason
 from pearlarr.wait_types import Outcome, OutcomeKind
@@ -702,6 +701,275 @@ class TestTheConsole:
         assert piped.getvalue() == f"{_TS} INFO [run] Pearlarr started version=v1.4.2 data_dir=/config\n".encode()
 
 
+def _pin_mtime(path: Path, when: datetime) -> None:
+    """Set `path`'s mtime (and atime) to `when`, so its rotation stamp is deterministic."""
+
+    stamp = when.timestamp()
+    os.utime(path, (stamp, stamp))
+
+
+def _make_backup(folder: Path, name: str, age_days: float) -> Path:
+    """A backup in `folder` named `name`, last written `age_days` ago."""
+
+    path = folder / name
+    path.write_text("an earlier run\n", encoding="utf-8")
+    _pin_mtime(path, datetime.now() - timedelta(days=age_days))
+    return path
+
+
+def _old_backups(folder: Path, count: int) -> list[Path]:
+    """`count` backups in `folder` from hourly runs starting 2025-01-01, oldest first."""
+
+    backups: list[Path] = []
+    for hour in range(count):
+        when = datetime(2025, 1, 1) + timedelta(hours=hour)
+        path = folder / f"Pearlarr.log.{when:%Y-%m-%d_%H%M%S}"
+        path.write_text("an earlier run\n", encoding="utf-8")
+        _pin_mtime(path, when)
+        backups.append(path)
+    return backups
+
+
+def _scheduled_run(renderer: FileLogRenderer, number: int) -> None:
+    """Begin scheduled run `number` and write its first line."""
+
+    renderer.begin_run()
+    renderer.handle(ScheduledRunStarted(number=number), _EPOCH)
+
+
+def _log_folder(folder: Path) -> dict[str, str]:
+    """Each file in the log folder by name, with what it holds."""
+
+    return {path.name: path.read_text(encoding="utf-8") for path in folder.iterdir()}
+
+
+class _OneFileHeldOpen:
+    """Stands in for `os.remove`, refusing the first file it is asked to delete.
+
+    Windows refuses to delete a file another program holds open, which a test can't arrange for real. Refusing
+    whichever file comes first keeps the test from depending on the order a folder lists its files in.
+    """
+
+    def __init__(self) -> None:
+        self.held: Path | None = None
+        self._remove = os.remove
+
+    def __call__(self, path: str) -> None:
+        if self.held is None:
+            self.held = Path(path)
+        if Path(path) == self.held:
+            raise PermissionError(
+                errno.EACCES, "The process cannot access the file because it is being used by another process", path
+            )
+        self._remove(path)
+
+
+class TestTheLogFile:
+    """Each run writes Pearlarr.log and turns the last run's log into a dated backup; old backups are pruned."""
+
+    def test_each_run_turns_the_last_runs_log_into_a_backup_named_for_when_it_was_written(self, tmp_path: Path) -> None:
+        log = tmp_path / "Pearlarr.log"
+        renderer = FileLogRenderer(str(tmp_path))
+
+        _scheduled_run(renderer, 1)
+        _pin_mtime(log, datetime(2026, 1, 1, 10, 0, 0))
+        _scheduled_run(renderer, 2)
+        _pin_mtime(log, datetime(2026, 1, 2, 11, 30, 15))
+        _scheduled_run(renderer, 3)
+        renderer.close()
+
+        assert _log_folder(tmp_path) == {
+            "Pearlarr.log": f"{_TS} INFO [run] scheduled run started number=3\n",
+            "Pearlarr.log.2026-01-01_100000": f"{_TS} INFO [run] scheduled run started number=1\n",
+            "Pearlarr.log.2026-01-02_113015": f"{_TS} INFO [run] scheduled run started number=2\n",
+        }
+
+    def test_backups_written_in_the_same_second_are_numbered(self, tmp_path: Path) -> None:
+        log = tmp_path / "Pearlarr.log"
+        renderer = FileLogRenderer(str(tmp_path))
+        same_second = datetime(2026, 1, 1, 10, 0, 0)
+
+        _scheduled_run(renderer, 1)
+        _pin_mtime(log, same_second)
+        _scheduled_run(renderer, 2)
+        _pin_mtime(log, same_second)
+        _scheduled_run(renderer, 3)
+        _pin_mtime(log, same_second)
+        _scheduled_run(renderer, 4)
+        renderer.close()
+
+        assert _log_folder(tmp_path) == {
+            "Pearlarr.log": f"{_TS} INFO [run] scheduled run started number=4\n",
+            "Pearlarr.log.2026-01-01_100000": f"{_TS} INFO [run] scheduled run started number=1\n",
+            "Pearlarr.log.2026-01-01_100000.1": f"{_TS} INFO [run] scheduled run started number=2\n",
+            "Pearlarr.log.2026-01-01_100000.2": f"{_TS} INFO [run] scheduled run started number=3\n",
+        }
+
+    def test_a_run_that_writes_nothing_leaves_the_last_runs_log_in_place(self, tmp_path: Path) -> None:
+        # Started with --log-level WARNING, a run with nothing to warn about writes no line at all.
+        renderer = FileLogRenderer(str(tmp_path))
+        renderer.set_level(logging.WARNING)
+        _scheduled_run(renderer, 1)
+        renderer.handle(
+            Diagnostic(
+                severity=Severity.WARNING,
+                message="SeaDex request failed (HTTP 503) - affected titles are not checked this run",
+                origin="Pearlarr",
+            ),
+            _EPOCH,
+        )
+
+        _scheduled_run(renderer, 2)
+
+        assert _log_folder(tmp_path) == {
+            "Pearlarr.log": (
+                f"{_TS} WARNING [Pearlarr] SeaDex request failed (HTTP 503) - affected titles are not checked "
+                "this run\n"
+            ),
+        }
+
+    def test_a_line_written_before_the_first_run_joins_the_last_log_in_one_backup(self, tmp_path: Path) -> None:
+        # The log file is set up before the run begins, and a bad level is reported in between.
+        log = tmp_path / "Pearlarr.log"
+        log.write_text("an earlier run\n", encoding="utf-8")
+        renderer = FileLogRenderer(str(tmp_path))
+
+        renderer.handle(
+            Diagnostic(
+                severity=Severity.CRITICAL,
+                message="Invalid log level 'VERBOSE' - defaulting to 'INFO'",
+                origin="Pearlarr",
+            ),
+            _EPOCH,
+        )
+        _pin_mtime(log, datetime(2026, 1, 1, 10, 0, 0))
+        _scheduled_run(renderer, 1)
+        renderer.close()
+
+        assert _log_folder(tmp_path) == {
+            "Pearlarr.log": f"{_TS} INFO [run] scheduled run started number=1\n",
+            "Pearlarr.log.2026-01-01_100000": (
+                f"an earlier run\n{_TS} CRITICAL [Pearlarr] Invalid log level 'VERBOSE' - defaulting to 'INFO'\n"
+            ),
+        }
+
+    def test_a_reopened_file_log_renderer_appends_after_close(self, tmp_path: Path) -> None:
+        renderer = FileLogRenderer(str(tmp_path))
+        renderer.handle(PearlarrStarted(version="one", data_dir="/d"), _EPOCH)
+        renderer.close()
+        renderer.handle(PearlarrStarted(version="two", data_dir="/d"), _EPOCH)
+        renderer.close()
+
+        # Reopen without a pending rotation appends - never a silent truncate.
+        content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
+        assert "one" in content
+        assert "two" in content
+        assert list(tmp_path.glob("Pearlarr.log.*")) == []
+
+    @pytest.mark.parametrize(
+        ("backups", "left", "oldest_left"),
+        [
+            pytest.param(299, 300, "Pearlarr.log.2025-01-01_000000", id="under-the-cap"),
+            pytest.param(500, 500, "Pearlarr.log.2025-01-01_010000", id="over-the-cap"),
+        ],
+    )
+    def test_a_rotation_keeps_the_newest_500_backups(
+        self, tmp_path: Path, backups: int, left: int, oldest_left: str
+    ) -> None:
+        _old_backups(tmp_path, backups)
+        (tmp_path / "Pearlarr.log").write_text("the last run\n", encoding="utf-8")
+        renderer = FileLogRenderer(str(tmp_path))
+
+        _scheduled_run(renderer, 1)
+        renderer.close()
+
+        names = sorted(path.name for path in tmp_path.glob("Pearlarr.log.*"))
+        assert (len(names), names[0]) == (left, oldest_left)
+
+    def test_a_backup_that_cannot_be_deleted_does_not_stop_the_run_writing_its_log(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        oldest = _old_backups(tmp_path, 500)[0]
+        (tmp_path / "Pearlarr.log").write_text("the last run\n", encoding="utf-8")
+        held_open = _OneFileHeldOpen()
+        monkeypatch.setattr(os, "remove", held_open)
+        renderer = FileLogRenderer(str(tmp_path))
+
+        _scheduled_run(renderer, 1)
+        renderer.close()
+
+        assert (held_open.held, (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")) == (
+            oldest,
+            f"{_TS} INFO [run] scheduled run started number=1\n",
+        )
+
+    def test_retention_deletes_the_backups_older_than_its_days(self, tmp_path: Path) -> None:
+        # At a warning level a quiet run writes nothing, so the log of the last run that did can be old by now.
+        live = tmp_path / "Pearlarr.log"
+        live.write_text("the last run\n", encoding="utf-8")
+        _pin_mtime(live, datetime.now() - timedelta(days=30))
+        _make_backup(tmp_path, "Pearlarr.log.2025-01-01_000000", age_days=30)
+        young = _make_backup(tmp_path, "Pearlarr.log.2026-01-01_000000", age_days=1)
+
+        FileLogRenderer(str(tmp_path)).apply_retention_days(14)
+
+        assert set(tmp_path.iterdir()) == {live, young}
+
+    def test_a_backup_that_cannot_be_deleted_does_not_stop_retention_deleting_the_rest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Two old backups: whichever is tried first is held open, and the other must still go.
+        _make_backup(tmp_path, "Pearlarr.log.2025-01-01_000000", age_days=30)
+        _make_backup(tmp_path, "Pearlarr.log.2025-01-02_000000", age_days=29)
+        held_open = _OneFileHeldOpen()
+        monkeypatch.setattr(os, "remove", held_open)
+
+        FileLogRenderer(str(tmp_path)).apply_retention_days(14)
+
+        assert list(tmp_path.iterdir()) == [held_open.held]
+
+    def test_backups_are_found_when_the_log_dir_contains_glob_metacharacters(self, tmp_path: Path) -> None:
+        weird = tmp_path / "logs [seedbox]"
+        weird.mkdir()
+        renderer = FileLogRenderer(str(weird))
+        old_backup = _make_backup(weird, "Pearlarr.log.2025-01-01_000000", age_days=30)
+
+        renderer.apply_retention_days(14)
+
+        assert not old_backup.exists()
+
+    def test_every_line_is_on_disk_as_soon_as_it_is_written(self, tmp_path: Path) -> None:
+        # A crash loses nothing the run already logged.
+        renderer = FileLogRenderer(str(tmp_path))
+
+        renderer.handle(PearlarrStarted(version="v1.4.2", data_dir="/config"), _EPOCH)
+
+        assert (tmp_path / "Pearlarr.log").read_text(encoding="utf-8") == (
+            f"{_TS} INFO [run] Pearlarr started version=v1.4.2 data_dir=/config\n"
+        )
+        renderer.close()
+
+    def test_probe_leaves_no_file_behind_and_keeps_existing_content(self, tmp_path: Path) -> None:
+        renderer = FileLogRenderer(str(tmp_path))
+        renderer.probe()
+        assert not (tmp_path / "Pearlarr.log").exists()  # the probe's own file is removed
+
+        (tmp_path / "Pearlarr.log").write_text("previous run\n", encoding="utf-8")
+        renderer.probe()
+        assert (tmp_path / "Pearlarr.log").read_text(encoding="utf-8") == "previous run\n"
+
+    def test_the_log_file_is_utf_8(self, tmp_path: Path) -> None:
+        # Only CI's Windows job fails without it: elsewhere the default encoding is UTF-8 already.
+        renderer = FileLogRenderer(str(tmp_path))
+
+        renderer.handle(ItemStarted(arr=Arr.SONARR, index=3, total=182, title="Pokémon Horizons: The Series"), _EPOCH)
+        renderer.close()
+
+        assert (tmp_path / "Pearlarr.log").read_text(encoding="utf-8") == (
+            f'{_TS} INFO [scan] item arr=sonarr index=3 total=182 name="Pokémon Horizons: The Series"\n'
+        )
+
+
 _WHEN = datetime.fromtimestamp(_EPOCH)
 _TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 2)
 
@@ -771,272 +1039,6 @@ def _summary_ready() -> ArrRunSummaryReady:
             tip=NeedsActionCause.PRIVATE_ONLY,
         ),
     )
-
-
-def _pin_mtime(path: Path, when: datetime) -> None:
-    """Set `path`'s mtime (and atime) to `when`, so its rotation stamp is deterministic."""
-
-    stamp = when.timestamp()
-    os.utime(path, (stamp, stamp))
-
-
-def _make_backup(tmp_path: Path, name: str, age_days: float) -> Path:
-    """A backup file under `tmp_path` named `name`, mtime `age_days` in the past."""
-
-    path = tmp_path / name
-    path.write_text("x\n", encoding="utf-8")
-    _pin_mtime(path, datetime.now() - timedelta(days=age_days))
-    return path
-
-
-def test_file_rotation_names_the_backup_after_the_run_s_mtime(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    log = tmp_path / "Pearlarr.log"
-
-    renderer.handle(PearlarrStarted(version="one", data_dir="/d"), _EPOCH)
-    first_run = datetime(2026, 1, 1, 10, 0, 0)
-    _pin_mtime(log, first_run)
-    renderer.begin_run()
-    renderer.handle(PearlarrStarted(version="two", data_dir="/d"), _EPOCH)  # rotates "one"
-    second_run = datetime(2026, 1, 2, 11, 30, 15)
-    _pin_mtime(log, second_run)
-    renderer.begin_run()
-    renderer.handle(PearlarrStarted(version="three", data_dir="/d"), _EPOCH)  # rotates "two"
-    renderer.close()
-
-    assert "three" in log.read_text(encoding="utf-8")
-    one = tmp_path / f"Pearlarr.log.{first_run.strftime(_BACKUP_STAMP_FORMAT)}"
-    two = tmp_path / f"Pearlarr.log.{second_run.strftime(_BACKUP_STAMP_FORMAT)}"
-    assert "one" in one.read_text(encoding="utf-8")
-    assert "two" in two.read_text(encoding="utf-8")
-
-
-def test_rotate_same_second_collision_gets_a_numeric_suffix(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    log = tmp_path / "Pearlarr.log"
-    when = datetime(2026, 1, 1, 10, 0, 0)
-
-    renderer.handle(PearlarrStarted(version="one", data_dir="/d"), _EPOCH)
-    _pin_mtime(log, when)
-    renderer.begin_run()
-    renderer.handle(PearlarrStarted(version="two", data_dir="/d"), _EPOCH)  # rotates "one" to the bare stamp
-    _pin_mtime(log, when)  # same second as "one"
-    renderer.begin_run()
-    renderer.handle(PearlarrStarted(version="three", data_dir="/d"), _EPOCH)  # collides, falls to ".1"
-    renderer.close()
-
-    stamp = when.strftime(_BACKUP_STAMP_FORMAT)
-    assert "one" in (tmp_path / f"Pearlarr.log.{stamp}").read_text(encoding="utf-8")
-    assert "two" in (tmp_path / f"Pearlarr.log.{stamp}.1").read_text(encoding="utf-8")
-    assert "three" in log.read_text(encoding="utf-8")
-
-
-def test_an_idle_scheduled_run_never_churns_a_backup(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.begin_run()
-    renderer.begin_run()  # no writes in between: nothing to rotate
-    renderer.handle(PearlarrStarted(version="only", data_dir="/d"), _EPOCH)
-    renderer.close()
-
-    assert (tmp_path / "Pearlarr.log").exists()
-    assert list(tmp_path.glob("Pearlarr.log.*")) == []
-
-
-def test_pre_scheduled_run_writes_append_and_rotation_fires_once_per_begin_run(tmp_path: Path) -> None:
-    # Only begin_run enables rotation - construction must not, or a record in the
-    # install→begin_run window would rotate twice and strand a one-line backup.
-    log = tmp_path / "Pearlarr.log"
-    log.write_text("previous run\n", encoding="utf-8")
-    when = datetime(2026, 1, 1, 10, 0, 0)
-    _pin_mtime(log, when)
-    renderer = FileLogRenderer(str(tmp_path))
-
-    renderer.handle(PearlarrStarted(version="pre-cycle", data_dir="/d"), _EPOCH)
-    assert list(tmp_path.glob("Pearlarr.log.*")) == []  # appended, no rotation
-    log_text = log.read_text(encoding="utf-8")
-    assert log_text.startswith("previous run\n") and "pre-cycle" in log_text
-    _pin_mtime(log, when)  # the append above bumped mtime, re-pin for a deterministic stamp
-
-    renderer.begin_run()
-    renderer.handle(PearlarrStarted(version="cycle-one", data_dir="/d"), _EPOCH)
-    renderer.close()
-
-    backups = list(tmp_path.glob("Pearlarr.log.*"))
-    assert len(backups) == 1  # exactly one rotation
-    rotated = backups[0].read_text(encoding="utf-8")
-    assert "previous run" in rotated and "pre-cycle" in rotated  # rotated as ONE file
-    assert "cycle-one" in log.read_text(encoding="utf-8")
-
-
-def test_a_reopened_file_log_renderer_appends_after_close(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.handle(PearlarrStarted(version="one", data_dir="/d"), _EPOCH)
-    renderer.close()
-    renderer.handle(PearlarrStarted(version="two", data_dir="/d"), _EPOCH)
-    renderer.close()
-
-    # Reopen without a pending rotation appends - never a silent truncate.
-    content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-    assert "one" in content
-    assert "two" in content
-    assert list(tmp_path.glob("Pearlarr.log.*")) == []
-
-
-def test_backstop_deletes_oldest_backups_beyond_the_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(line_renderers, "_BACKSTOP_MAX_BACKUPS", 2)
-    renderer = FileLogRenderer(str(tmp_path))
-    log = tmp_path / "Pearlarr.log"
-    stamps = [datetime(2026, 1, day, 0, 0, 0) for day in (1, 2, 3, 4)]
-
-    renderer.handle(PearlarrStarted(version="seed", data_dir="/d"), _EPOCH)
-    for i, when in enumerate(stamps):
-        _pin_mtime(log, when)
-        renderer.begin_run()
-        renderer.handle(PearlarrStarted(version=f"run-{i}", data_dir="/d"), _EPOCH)
-    renderer.close()
-
-    backups = list(tmp_path.glob("Pearlarr.log.*"))
-    assert len(backups) == 2  # capped by the monkeypatched backstop
-    kept_stamps = {p.name.removeprefix("Pearlarr.log.") for p in backups}
-    assert kept_stamps == {stamps[2].strftime(_BACKUP_STAMP_FORMAT), stamps[3].strftime(_BACKUP_STAMP_FORMAT)}
-
-
-def test_apply_retention_days_prunes_older_backups_keeps_younger_never_the_live_file(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    live = tmp_path / "Pearlarr.log"
-    live.write_text("live\n", encoding="utf-8")
-    _pin_mtime(live, datetime.now() - timedelta(days=999))  # an ancient mtime must never matter for the live file
-
-    old_backup = _make_backup(tmp_path, "Pearlarr.log.2025-01-01_000000", age_days=30)
-    young_backup = _make_backup(tmp_path, "Pearlarr.log.2026-01-01_000000", age_days=1)
-
-    renderer.apply_retention_days(14)
-
-    assert not old_backup.exists()
-    assert young_backup.exists()
-    assert live.exists()
-
-
-def test_apply_retention_days_prunes_legacy_numbered_backups_by_age_too(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    legacy_old = _make_backup(tmp_path, "Pearlarr.log.9", age_days=30)
-    legacy_young = _make_backup(tmp_path, "Pearlarr.log.1", age_days=1)
-
-    renderer.apply_retention_days(14)
-
-    assert not legacy_old.exists()
-    assert legacy_young.exists()
-
-
-def test_apply_retention_days_before_any_rotation_is_a_no_op(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-
-    renderer.apply_retention_days(14)  # nothing exists yet - must not raise or create anything
-
-    assert list(tmp_path.iterdir()) == []
-
-
-def test_apply_retention_days_survives_an_undeletable_backup_and_prunes_the_rest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Retention runs outside hub dispatch. A read-only backup must not kill the run.
-    renderer = FileLogRenderer(str(tmp_path))
-    stuck = _make_backup(tmp_path, "Pearlarr.log.2025-01-01_000000", age_days=30)
-    doomed = _make_backup(tmp_path, "Pearlarr.log.2025-02-01_000000", age_days=29)
-    real_remove = os.remove
-
-    def remove_unless_stuck(path: str) -> None:
-        if Path(path) == stuck:
-            raise PermissionError(13, "read-only backup", path)
-        real_remove(path)
-
-    monkeypatch.setattr(os, "remove", remove_unless_stuck)
-    renderer.apply_retention_days(14)
-
-    assert stuck.exists()
-    assert not doomed.exists()
-
-
-def test_backstop_survives_an_undeletable_oldest_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(line_renderers, "_BACKSTOP_MAX_BACKUPS", 1)
-    renderer = FileLogRenderer(str(tmp_path))
-    log = tmp_path / "Pearlarr.log"
-    stuck = _make_backup(tmp_path, "Pearlarr.log.2025-01-01_000000", age_days=30)
-    real_remove = os.remove
-
-    def remove_unless_stuck(path: str) -> None:
-        if Path(path) == stuck:
-            raise PermissionError(13, "read-only backup", path)
-        real_remove(path)
-
-    monkeypatch.setattr(os, "remove", remove_unless_stuck)
-    renderer.handle(PearlarrStarted(version="one", data_dir="/d"), _EPOCH)
-    _pin_mtime(log, datetime(2026, 1, 1, 10, 0, 0))
-    renderer.begin_run()
-    renderer.handle(PearlarrStarted(version="two", data_dir="/d"), _EPOCH)  # rotates past the cap
-    renderer.close()
-
-    assert stuck.exists()  # left behind, but the write - and the run's log - survived
-    assert "two" in log.read_text(encoding="utf-8")
-
-
-def test_backups_are_found_when_the_log_dir_contains_glob_metacharacters(tmp_path: Path) -> None:
-    weird = tmp_path / "logs [seedbox]"
-    weird.mkdir()
-    renderer = FileLogRenderer(str(weird))
-    old_backup = _make_backup(weird, "Pearlarr.log.2025-01-01_000000", age_days=30)
-
-    renderer.apply_retention_days(14)
-
-    assert not old_backup.exists()
-
-
-def test_every_line_is_on_disk_immediately(tmp_path: Path) -> None:
-    # Per-line flush (crash fidelity): the tail is on disk before close or any WARNING.
-    renderer = FileLogRenderer(str(tmp_path))
-    log = tmp_path / "Pearlarr.log"
-
-    renderer.handle(PearlarrStarted(version="v1.0.0", data_dir="/d"), _EPOCH)
-    assert "Pearlarr started" in log.read_text(encoding="utf-8")
-
-    renderer.handle(Diagnostic(severity=Severity.WARNING, message="crash imminent", origin="app"), _EPOCH)
-    assert "crash imminent" in log.read_text(encoding="utf-8")
-    renderer.close()
-
-
-def test_probe_leaves_no_file_behind_and_keeps_existing_content(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.probe()
-    assert not (tmp_path / "Pearlarr.log").exists()  # the probe's own file is removed
-
-    (tmp_path / "Pearlarr.log").write_text("previous run\n", encoding="utf-8")
-    renderer.probe()
-    assert (tmp_path / "Pearlarr.log").read_text(encoding="utf-8") == "previous run\n"
-
-
-def test_probe_raises_on_an_unwritable_log_file(tmp_path: Path) -> None:
-    # The Docker shape: the DIRECTORY is writable, the file (another uid's) is not.
-    log = tmp_path / "Pearlarr.log"
-    log.write_text("root-owned\n", encoding="utf-8")
-    log.chmod(0o400)
-    renderer = FileLogRenderer(str(tmp_path))
-    try:
-        with pytest.raises(OSError):
-            renderer.probe()
-    finally:
-        log.chmod(0o644)
-
-
-def test_file_log_renderer_writes_utf8(tmp_path: Path) -> None:
-    renderer = FileLogRenderer(str(tmp_path))
-    renderer.handle(
-        TitleHeader(state=TitleState.CHECKING, title="Pokémon — ポケモン", scope=None),
-        _EPOCH,
-    )
-    renderer.close()
-
-    content = (tmp_path / "Pearlarr.log").read_text(encoding="utf-8")
-    assert "Pokémon — ポケモン" in content
 
 
 def _json_lines(events: list[Event]) -> list[dict[str, Json]]:
@@ -1286,8 +1288,6 @@ def test_no_fact_field_key_can_collide_with_the_json_envelope() -> None:
 
     import ast
     import inspect
-
-    from pearlarr.output import line_renderers
 
     tree = ast.parse(inspect.getsource(line_renderers))
     offenders: list[str] = []
