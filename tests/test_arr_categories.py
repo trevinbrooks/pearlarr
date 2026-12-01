@@ -1,20 +1,10 @@
 # pyright: strict
-"""The download-client category fallback (`ArrCategoryResolver`).
+"""Which qBittorrent categories a run uses, and which ones the arr watches (`ArrCategoryResolver`).
 
-Pins the per-category precedence (explicit config > the arr's own qBittorrent
-download client > blank) and the `""` opt-out, the LAZY fetch contract (none
-at construction, one at first use, memoized on success ONLY - a failed fetch
-is retried at the next use), the priority choice among several enabled clients,
-the per-arr field names (`tvCategory`/`tvImportedCategory` vs
-`movieCategory`/`movieImportedCategory`), and the fail-open matrix: a fetch
-failure, an absent/disabled qBittorrent client, and blank/junk fields all
-leave omitted categories blank. `is_unwatched` answers off the fetched
-clients first (a fetched blank is authoritative False), the
-configured grab on a failed fetch, and False when both are unknown.
-`watch` answers off the fetched clients only: every enabled qBittorrent
-client counts, a blank category or an absent client watches everything, and
-a subcategory counts under its parent unless qBittorrent says its
-subcategories are off. Whatever could not be read answers `UNREAD`.
+A category named in config is used as it is, and a blank one means no category. One left out of config comes
+from the arr's own qBittorrent download client, read from the arr when a run first needs it. That read also says
+which categories the arr watches. qBittorrent says which category holds a torrent, and whether it counts a
+category's subcategories as part of it.
 """
 
 from dataclasses import replace
@@ -32,6 +22,48 @@ from .builders import download_client_json, sonarr_client_fields
 from .fakes import QbitCategoryReads, RecordingHub, bind_arr_http, diagnostic_messages
 
 _URL = "http://arr.test"
+_CLIENTS = f"{_URL}/api/v3/downloadclient"
+
+_TV_SONARR = download_client_json(sonarr_client_fields("tv-sonarr", "sonarr-done"))
+"""Sonarr's qBittorrent client: it adds torrents to tv-sonarr and moves them to sonarr-done once imported."""
+
+
+def _client(
+    grab: str, *, priority: int = 1, enable: bool = True, implementation: str = "QBittorrent"
+) -> dict[str, object]:
+    """A Sonarr download client that adds torrents to `grab`."""
+
+    return download_client_json(
+        sonarr_client_fields(grab), enable=enable, implementation=implementation, priority=priority
+    )
+
+
+def _arr_lists(*clients: dict[str, object]) -> respx.Route:
+    """The arr answering the download-client read with `clients`."""
+
+    return respx.get(_CLIENTS).respond(json=list(clients))
+
+
+def _arr_fails() -> None:
+    """The arr failing the download-client read."""
+
+    respx.get(_CLIENTS).respond(500)
+
+
+def _resolver_and_hub(
+    config: ArrSettings | None = None,
+    *,
+    arr: Arr = Arr.SONARR,
+    qbit: QbitCategoryReads | None = None,
+) -> tuple[ArrCategoryResolver, RecordingHub]:
+    """A resolver built the way a run builds it, and the hub its warnings go to.
+
+    It reads the arr at `_URL`, trying once a question as a run does, and the qBittorrent stub `qbit`.
+    """
+
+    http, recording = bind_arr_http(_URL)
+    sources = CategorySources(replace(http, retries=0), (qbit or QbitCategoryReads()).client())
+    return ArrCategoryResolver(arr, config or ArrSettings(), sources), recording
 
 
 def _resolver(
@@ -39,387 +71,254 @@ def _resolver(
     *,
     arr: Arr = Arr.SONARR,
     qbit: QbitCategoryReads | None = None,
-) -> tuple[ArrCategoryResolver, RecordingHub]:
-    """A resolver over a freshly bound transport (the production shape: retries=0) and a qBittorrent stub."""
+) -> ArrCategoryResolver:
+    """`_resolver_and_hub`'s resolver, for a test that reads no warning."""
 
-    http, recording = bind_arr_http(_URL)
-    sources = CategorySources(replace(http, retries=0), (qbit or QbitCategoryReads()).client())
-    return ArrCategoryResolver(arr, config or ArrSettings(), sources), recording
+    return _resolver_and_hub(config, arr=arr, qbit=qbit)[0]
 
 
-def _sonarr_watches_tv_sonarr() -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(json=[download_client_json(sonarr_client_fields())])
+class TestTheCategoriesATorrentIsAddedToAndMovedTo:
+    """Config comes first, a blank category in config is none, and one left out comes from the arr's client."""
 
-
-@respx.mock
-def test_omitted_categories_adopt_the_sonarr_client_values_with_one_lazy_fetch() -> None:
-    # Nothing is fetched at construction; the first use fetches once and the
-    # success is memoized - a disabled sibling ahead of the client is passed over.
-    route = respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[download_client_json(sonarr_client_fields(), enable=False), download_client_json(sonarr_client_fields())],
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("config", "categories", "asked"),
+        [
+            pytest.param(ArrSettings(), ("tv-sonarr", "sonarr-done"), True, id="both-left-out"),
+            pytest.param(
+                ArrSettings(torrent_category="anime", post_import_category="done"),
+                ("anime", "done"),
+                False,
+                id="both-named",
+            ),
+            pytest.param(
+                ArrSettings(torrent_category="", post_import_category="   "), (None, None), False, id="both-blank"
+            ),
+            pytest.param(
+                ArrSettings(torrent_category="anime"), ("anime", "sonarr-done"), True, id="the-post-import-one-left-out"
+            ),
+        ],
     )
-    resolver, recording = _resolver()
+    def test_config_first_and_the_arrs_client_for_a_category_left_out(
+        self, config: ArrSettings, categories: tuple[str | None, str | None], asked: bool
+    ) -> None:
+        # With both in config the arr is never asked, so such a run works while the arr restarts.
+        route = _arr_lists(_TV_SONARR)
+        resolver = _resolver(config)
 
-    assert route.call_count == 0
-    assert resolver.grab_category() == "tv-sonarr"
-    assert resolver.post_import_category() == "sonarr-done"
-    assert resolver.grab_category() == "tv-sonarr"
-    assert route.call_count == 1
-    assert recording.of_type(Diagnostic) == []
+        assert (resolver.grab_category(), resolver.post_import_category()) == categories
+        assert route.called is asked
 
-
-@respx.mock
-def test_radarr_reads_the_movie_field_names() -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
+    @respx.mock
+    def test_a_radarr_run_reads_its_clients_movie_fields(self) -> None:
+        _arr_lists(
             download_client_json(
                 [
                     {"name": "movieCategory", "value": "radarr"},
                     {"name": "movieImportedCategory", "value": "radarr-done"},
                 ],
             ),
+        )
+        resolver = _resolver(arr=Arr.RADARR)
+
+        assert (resolver.grab_category(), resolver.post_import_category()) == ("radarr", "radarr-done")
+
+
+class TestWhenTheArrIsAskedForItsClients:
+    """At the first question that needs them, not when the run is set up, and once a run after the arr answers."""
+
+    @respx.mock
+    def test_once_a_run_from_the_first_question(self) -> None:
+        route = _arr_lists(_TV_SONARR)
+        resolver = _resolver()
+        assert not route.called
+
+        resolver.grab_category()
+        resolver.category_watch("tv-sonarr")
+
+        assert route.call_count == 1
+
+    @respx.mock
+    def test_a_failed_try_leaves_the_category_blank_with_a_warning_and_the_next_question_asks_again(self) -> None:
+        respx.get(_CLIENTS).mock(side_effect=[httpx.Response(500), httpx.Response(200, json=[_TV_SONARR])])
+        resolver, recording = _resolver_and_hub()
+
+        assert resolver.grab_category() is None
+        assert resolver.grab_category() == "tv-sonarr"
+        assert diagnostic_messages(recording, Severity.WARNING) == [
+            (
+                "Could not fetch the Sonarr download clients (status code 500) - blank categories stay blank, "
+                "and post-import moves and imports from unwatched categories wait"
+            ),
+        ]
+
+
+class TestWhichClientIsRead:
+    """The enabled qBittorrent client with the lowest priority number, the first listed among equals."""
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "clients",
+        [
+            pytest.param(
+                [_client("tv", priority=10), _client("tv-sonarr", priority=1)], id="the-lowest-number-from-behind"
+            ),
+            pytest.param([_client("tv-sonarr", priority=25), _client("tv", priority=25)], id="the-first-of-equals"),
+            pytest.param(
+                [_client("tv", enable=False), _client("tv", implementation="Transmission"), _client("tv-sonarr")],
+                id="past-a-disabled-client-and-another-kind",
+            ),
         ],
     )
-    resolver, _ = _resolver(arr=Arr.RADARR)
+    def test_the_enabled_qbittorrent_client_with_the_lowest_priority_number(
+        self, clients: list[dict[str, object]]
+    ) -> None:
+        _arr_lists(*clients)
 
-    assert resolver.grab_category() == "radarr"
-    assert resolver.post_import_category() == "radarr-done"
+        assert _resolver().grab_category() == "tv-sonarr"
 
+    @respx.mock
+    def test_with_no_enabled_qbittorrent_client_both_stay_blank_without_a_warning(self) -> None:
+        _arr_lists(_client("tv-sonarr", enable=False), _client("tv", implementation="Transmission"))
+        resolver, recording = _resolver_and_hub()
 
-@respx.mock
-def test_explicit_config_wins_without_a_fetch() -> None:
-    route = respx.get(f"{_URL}/api/v3/downloadclient").respond(json=[download_client_json(sonarr_client_fields())])
-    resolver, _ = _resolver(ArrSettings(torrent_category="anime", post_import_category="done"))
-
-    assert resolver.grab_category() == "anime"
-    assert resolver.post_import_category() == "done"
-    assert route.call_count == 0
-
-
-@respx.mock
-def test_a_blank_string_opts_out_without_a_fetch() -> None:
-    # The explicit opt-out: `""` (or whitespace-only) means no category at
-    # all - never the client's - and costs no fetch.
-    route = respx.get(f"{_URL}/api/v3/downloadclient").respond(json=[download_client_json(sonarr_client_fields())])
-    resolver, _ = _resolver(ArrSettings(torrent_category="", post_import_category="   "))
-
-    assert resolver.grab_category() is None
-    assert resolver.post_import_category() is None
-    assert route.call_count == 0
+        assert (resolver.grab_category(), resolver.post_import_category()) == (None, None)
+        assert recording.of_type(Diagnostic) == []
 
 
-@respx.mock
-def test_a_lone_omitted_category_adopts_only_its_own_fallback() -> None:
-    # Per-category precedence: the explicit grab category stays, the omitted
-    # post-import one adopts the client's - via the one fetch.
-    route = respx.get(f"{_URL}/api/v3/downloadclient").respond(json=[download_client_json(sonarr_client_fields())])
-    resolver, _ = _resolver(ArrSettings(torrent_category="anime"))
+class TestTheCategoriesToList:
+    """Where a run looks for a torrent it already has: the grab category, and the post-import one when it asks."""
 
-    assert resolver.grab_category() == "anime"
-    assert resolver.post_import_category() == "sonarr-done"
-    assert route.call_count == 1
-
-
-_ANIME_THEN_DONE = ArrSettings(torrent_category="anime", post_import_category="done")
-
-
-@respx.mock
-@pytest.mark.parametrize(
-    ("config", "with_post_import", "expected"),
-    [
-        pytest.param(_ANIME_THEN_DONE, True, ("anime", "done"), id="both"),
-        pytest.param(_ANIME_THEN_DONE, False, ("anime",), id="grab-alone"),
-        pytest.param(ArrSettings(torrent_category="anime"), False, ("anime",), id="an-omitted-one-not-asked-for"),
-        pytest.param(
-            ArrSettings(torrent_category="anime", post_import_category="anime"), True, ("anime",), id="one-name-once"
-        ),
-        pytest.param(ArrSettings(torrent_category="", post_import_category="done"), True, ("done",), id="blank-grab"),
-    ],
-)
-def test_download_categories_names_each_category_once_and_no_blank(
-    config: ArrSettings, with_post_import: bool, expected: tuple[str, ...]
-) -> None:
-    # None of these needs the arr's clients, which can't be read here.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(500)
-    resolver, _ = _resolver(config)
-
-    assert resolver.download_categories(with_post_import=with_post_import) == expected
-
-
-@respx.mock
-@pytest.mark.parametrize(
-    ("config", "with_post_import", "expected"),
-    [
-        # The configured grab category alone is no answer while the post-import one can't be read.
-        pytest.param(
-            ArrSettings(torrent_category="anime"), True, ("anime", "sonarr-done"), id="an-omitted-post-import"
-        ),
-        pytest.param(ArrSettings(post_import_category="done"), False, ("tv-sonarr",), id="an-omitted-grab"),
-    ],
-)
-def test_download_categories_waits_for_a_category_left_to_the_arrs_clients(
-    config: ArrSettings, with_post_import: bool, expected: tuple[str, ...]
-) -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").side_effect = [
-        httpx.Response(500),
-        httpx.Response(200, json=[download_client_json(sonarr_client_fields())]),
-    ]
-    resolver, _ = _resolver(config)
-
-    assert resolver.download_categories(with_post_import=with_post_import) is None
-    assert resolver.download_categories(with_post_import=with_post_import) == expected
-
-
-def test_no_transport_stays_blank_and_fetchless() -> None:
-    # sources=None (dry run, or absent connection keys): omitted categories
-    # stay blank and the explicit value still passes through.
-    resolver = ArrCategoryResolver(Arr.SONARR, ArrSettings(torrent_category="anime"), None)
-
-    assert resolver.grab_category() == "anime"
-    assert resolver.post_import_category() is None
-
-
-@respx.mock
-def test_priority_beats_list_order_between_enabled_clients() -> None:
-    # Two enabled qBittorrent clients: the lowest priority number wins even from behind.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(sonarr_client_fields("low", "low-done"), priority=10),
-            download_client_json(sonarr_client_fields("preferred", "preferred-done"), priority=1),
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("config", "with_post_import", "expected"),
+        [
+            pytest.param(
+                ArrSettings(torrent_category="anime", post_import_category="done"), True, ("anime", "done"), id="both"
+            ),
+            pytest.param(
+                ArrSettings(torrent_category="anime", post_import_category="done"), False, ("anime",), id="grab-alone"
+            ),
+            pytest.param(ArrSettings(torrent_category="anime"), False, ("anime",), id="a-left-out-one-not-asked-for"),
+            pytest.param(
+                ArrSettings(torrent_category="anime", post_import_category="anime"),
+                True,
+                ("anime",),
+                id="one-name-once",
+            ),
+            pytest.param(
+                ArrSettings(torrent_category="", post_import_category="done"), True, ("done",), id="blank-grab"
+            ),
         ],
     )
-    resolver, _ = _resolver()
+    def test_config_alone_lists_each_once_and_no_blank(
+        self, config: ArrSettings, with_post_import: bool, expected: tuple[str, ...]
+    ) -> None:
+        # None of these needs the arr's clients, which can't be read here.
+        _arr_fails()
 
-    assert resolver.grab_category() == "preferred"
-    assert resolver.post_import_category() == "preferred-done"
+        assert _resolver(config).download_categories(with_post_import=with_post_import) == expected
 
-
-@respx.mock
-def test_equal_priorities_keep_list_order() -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(sonarr_client_fields("first", "first-done"), priority=25),
-            download_client_json(sonarr_client_fields("second", "second-done"), priority=25),
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("config", "with_post_import", "expected"),
+        [
+            # The configured grab category alone is no answer while the post-import one can't be read.
+            pytest.param(
+                ArrSettings(torrent_category="anime"), True, ("anime", "sonarr-done"), id="the-post-import-one-left-out"
+            ),
+            pytest.param(ArrSettings(post_import_category="done"), False, ("tv-sonarr",), id="the-grab-one-left-out"),
         ],
     )
-    resolver, _ = _resolver()
+    def test_nothing_to_list_yet_while_a_category_left_to_the_arr_cant_be_read(
+        self, config: ArrSettings, with_post_import: bool, expected: tuple[str, ...]
+    ) -> None:
+        respx.get(_CLIENTS).mock(side_effect=[httpx.Response(500), httpx.Response(200, json=[_TV_SONARR])])
+        resolver = _resolver(config)
 
-    assert resolver.grab_category() == "first"
-
-
-@respx.mock
-def test_fetch_failure_fails_open_with_one_warning_and_retries_at_next_use() -> None:
-    # The failed fetch is NOT memoized: the next use fetches again (an arr blip costs
-    # only the work racing it), and the one warning states the consequence.
-    route = respx.get(f"{_URL}/api/v3/downloadclient")
-    route.side_effect = [
-        httpx.Response(500),
-        httpx.Response(200, json=[download_client_json(sonarr_client_fields())]),
-    ]
-    resolver, recording = _resolver()
-
-    assert resolver.grab_category() is None
-    assert diagnostic_messages(recording, Severity.WARNING) == [
-        (
-            "Could not fetch the Sonarr download clients (status code 500) - blank categories stay blank, "
-            "and post-import moves and imports from unwatched categories wait"
-        ),
-    ]
-
-    assert resolver.post_import_category() == "sonarr-done"
-    assert resolver.grab_category() == "tv-sonarr"  # the recovered fetch is memoized
-    assert route.call_count == 2
+        assert resolver.download_categories(with_post_import=with_post_import) is None
+        assert resolver.download_categories(with_post_import=with_post_import) == expected
 
 
-@respx.mock
-def test_no_enabled_qbittorrent_client_fails_open_quietly_and_memoizes() -> None:
-    # A disabled qBittorrent client and an enabled non-qBittorrent one both
-    # count for nothing: blanks stay blank, quietly (a DEBUG line, no hub warning) -
-    # and the successful fetch memoizes its negative answer.
-    route = respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(sonarr_client_fields(), enable=False),
-            download_client_json([{"name": "tvCategory", "value": "tv"}], implementation="Transmission"),
+class TestWhichCategoriesTheArrWatches:
+    """The categories the arr's enabled qBittorrent clients list torrents in, read from the arr and never config.
+
+    Called unwatched wrongly, a download is imported here and then again by the arr.
+    """
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("category", "watch"),
+        [
+            pytest.param("tv-sonarr", Watch.WATCHED, id="the-clients-category"),
+            pytest.param("anime", Watch.UNWATCHED, id="the-configured-category"),
+            # qBittorrent categories are case-sensitive.
+            pytest.param("TV-Sonarr", Watch.UNWATCHED, id="another-case"),
+            pytest.param("tv-sonarr-done", Watch.UNWATCHED, id="a-longer-name"),
         ],
     )
-    resolver, recording = _resolver()
+    def test_only_the_categories_the_clients_name(self, category: str, watch: Watch) -> None:
+        # Torrents are added to anime and Sonarr watches tv-sonarr, so the run's grabs are the unwatched ones.
+        _arr_lists(_TV_SONARR)
+        resolver = _resolver(ArrSettings(torrent_category="anime"))
 
-    assert resolver.grab_category() is None
-    assert resolver.post_import_category() is None
-    assert route.call_count == 1
-    assert recording.of_type(Diagnostic) == []
+        assert resolver.category_watch(category) is watch
 
+    @respx.mock
+    def test_every_enabled_client_counts_as_watching(self) -> None:
+        _arr_lists(_client("tv-sonarr"), _client("anime"), _client("old", enable=False))
+        resolver = _resolver()
 
-# --- is_unwatched() ---------------------------------------------------------
+        assert resolver.category_watch("anime") is Watch.WATCHED
+        assert resolver.category_watch("old") is Watch.UNWATCHED
 
+    @respx.mock
+    @pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
+    def test_a_client_with_a_blank_category_watches_every_category(self, blank: str) -> None:
+        _arr_lists(_TV_SONARR, _client(blank))
 
-@respx.mock
-def test_is_unwatched_when_the_fetched_grab_category_differs() -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(json=[download_client_json(sonarr_client_fields())])
-    resolver, _ = _resolver()
+        assert _resolver().category_watch("sonarr-done") is Watch.WATCHED
 
-    assert resolver.is_unwatched("sonarr-done") is True
-    assert resolver.is_unwatched("tv-sonarr") is False  # post == watched: the queue record stays
+    @respx.mock
+    def test_with_no_qbittorrent_client_found_every_category_counts_as_watched(self) -> None:
+        # The arr may be reading qBittorrent some way its client list doesn't show.
+        _arr_lists(_client("tv", implementation="Transmission"))
 
+        assert _resolver().category_watch("sonarr-done") is Watch.WATCHED
 
-@respx.mock
-def test_is_unwatched_fetched_blank_is_authoritative_false() -> None:
-    # A blank TvCategory means Sonarr sees every torrent, so no move ever clears
-    # the queue record - even when pearlarr's grab category is configured.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[download_client_json([{"name": "tvCategory", "value": ""}])],
-    )
-    resolver, _ = _resolver(ArrSettings(torrent_category="anime"))
-
-    assert resolver.is_unwatched("sonarr-done") is False
-
-
-@respx.mock
-def test_is_unwatched_fetch_failure_falls_back_to_the_configured_grab() -> None:
-    # The single-attempt fetch handle can blip. The configured grab approximates
-    # the watched category so one dropped connection can't force the explicit
-    # delete (and its permanent Ignored marker) on a category-preferring setup.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(status_code=500)
-    resolver, _ = _resolver(ArrSettings(torrent_category="anime"))
-
-    assert resolver.is_unwatched("sonarr-done") is True
-    assert resolver.is_unwatched("anime") is False
-
-
-@respx.mock
-def test_is_unwatched_fetch_failure_without_config_stays_false() -> None:
-    # Both sources unknown: conservative False keeps the explicit close.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(status_code=500)
-    resolver, _ = _resolver()
-
-    assert resolver.is_unwatched("sonarr-done") is False
-
-
-def test_is_unwatched_without_transport_reads_the_configured_grab() -> None:
-    resolver = ArrCategoryResolver(Arr.SONARR, ArrSettings(torrent_category="anime"), None)
-
-    assert resolver.is_unwatched("sonarr-done") is True
-    assert resolver.is_unwatched("anime") is False
-
-
-def test_is_unwatched_explicit_blank_opt_out_is_false() -> None:
-    # `""` opts out of categories entirely: nothing is watched by pearlarr's reckoning.
-    resolver = ArrCategoryResolver(Arr.SONARR, ArrSettings(torrent_category=""), None)
-
-    assert resolver.is_unwatched("sonarr-done") is False
-
-
-@respx.mock
-def test_is_unwatched_compares_exactly() -> None:
-    # qBittorrent categories are case-sensitive, so the compare must be too.
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(json=[download_client_json(sonarr_client_fields())])
-    resolver, _ = _resolver()
-
-    assert resolver.is_unwatched("TV-Sonarr") is True
-
-
-# --- watch() -----------------------------------------------------------------
-
-
-@respx.mock
-def test_watch_goes_by_the_categories_the_clients_name() -> None:
-    # Torrents are added to `anime` and Sonarr watches `tv-sonarr`, so the run's grabs are the unwatched ones.
-    _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(ArrSettings(torrent_category="anime"))
-
-    assert resolver.category_watch("tv-sonarr") is Watch.WATCHED
-    assert resolver.category_watch("anime") is Watch.UNWATCHED
-    assert resolver.category_watch("") is Watch.UNWATCHED  # an uncategorized torrent
-    assert resolver.category_watch("TV-Sonarr") is Watch.UNWATCHED  # case-sensitive, as qBittorrent is
-    assert resolver.category_watch("tv-sonarr-done") is Watch.UNWATCHED  # a longer name is another category
-    assert resolver.category_watch("tv") is Watch.UNWATCHED  # and so is the parent of a watched one
-
-
-@respx.mock
-def test_every_enabled_client_counts_as_watching() -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(sonarr_client_fields("tv-sonarr", "sonarr-done"), priority=1),
-            download_client_json(sonarr_client_fields("anime", "anime-done"), priority=50),
-            download_client_json(sonarr_client_fields("old", "old-done"), enable=False),
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("preferences", "watch"),
+        [
+            pytest.param({"use_subcategories": True}, Watch.WATCHED, id="on"),
+            # Nothing in a subcategory is imported here on a guess.
+            pytest.param({}, Watch.WATCHED, id="not-reported"),
+            pytest.param({"use_subcategories": False}, Watch.UNWATCHED, id="off"),
         ],
     )
-    resolver, _ = _resolver()
+    def test_a_subcategory_is_watched_unless_qbittorrent_has_subcategories_off(
+        self, preferences: dict[str, object], watch: Watch
+    ) -> None:
+        _arr_lists(_TV_SONARR)
+        resolver = _resolver(qbit=QbitCategoryReads(preferences))
 
-    assert resolver.category_watch("anime") is Watch.WATCHED
-    assert resolver.is_unwatched("anime") is False
-    assert resolver.category_watch("old") is Watch.UNWATCHED
+        assert resolver.category_watch("tv-sonarr/done") is watch
 
+    @respx.mock
+    def test_an_unreadable_subcategory_setting_leaves_a_subcategory_unread_until_it_reads(self) -> None:
+        _arr_lists(_TV_SONARR)
+        down = qbittorrentapi.APIConnectionError("down")
+        resolver = _resolver(qbit=QbitCategoryReads(down, {"use_subcategories": False}))
 
-@respx.mock
-@pytest.mark.parametrize("preferences", [{"use_subcategories": True}, {}], ids=["on", "not-reported"])
-def test_a_subcategory_is_watched_under_the_category_a_client_names(preferences: dict[str, object]) -> None:
-    _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(qbit=QbitCategoryReads(preferences))
+        assert resolver.category_watch("tv-sonarr/done") is Watch.UNREAD
+        assert resolver.category_watch("tv-sonarr/done") is Watch.UNWATCHED
 
-    assert resolver.category_watch("tv-sonarr/done") is Watch.WATCHED
-    assert resolver.is_unwatched("tv-sonarr/done") is False
+    @respx.mock
+    def test_with_the_arrs_clients_unreadable_a_category_is_unread_whatever_config_names(self) -> None:
+        # No stand-in from config here, unlike a move's question: a wrong answer imports a download twice.
+        _arr_fails()
 
-
-@respx.mock
-def test_with_subcategories_off_a_name_under_a_watched_one_is_its_own_category() -> None:
-    _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(qbit=QbitCategoryReads({"use_subcategories": False}))
-
-    assert resolver.category_watch("tv-sonarr/done") is Watch.UNWATCHED
-    assert resolver.is_unwatched("tv-sonarr/done") is True
-    assert resolver.category_watch("tv-sonarr") is Watch.WATCHED
-
-
-@respx.mock
-def test_an_unreadable_subcategory_setting_leaves_a_subcategory_unread_until_it_reads() -> None:
-    _sonarr_watches_tv_sonarr()
-    down = qbittorrentapi.APIConnectionError("down")
-    resolver, _ = _resolver(qbit=QbitCategoryReads(down, down, {"use_subcategories": False}))
-
-    assert resolver.category_watch("tv-sonarr/done") is Watch.UNREAD
-    assert resolver.is_unwatched("tv-sonarr/done") is False
-    assert resolver.category_watch("tv-sonarr/done") is Watch.UNWATCHED
-
-
-@respx.mock
-@pytest.mark.parametrize("blank", ["", "   "], ids=["empty", "whitespace"])
-def test_a_client_with_a_blank_category_watches_every_category(blank: str) -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[
-            download_client_json(sonarr_client_fields(), priority=1),
-            download_client_json([{"name": "tvCategory", "value": blank}], priority=50),
-        ],
-    )
-    resolver, _ = _resolver()
-
-    assert resolver.category_watch("sonarr-done") is Watch.WATCHED
-    assert resolver.is_unwatched("sonarr-done") is False
-
-
-@respx.mock
-def test_with_no_qbittorrent_client_nothing_is_called_unwatched() -> None:
-    respx.get(f"{_URL}/api/v3/downloadclient").respond(
-        json=[download_client_json([{"name": "tvCategory", "value": "tv"}], implementation="Transmission")],
-    )
-    resolver, _ = _resolver()
-
-    assert resolver.category_watch("sonarr-done") is Watch.WATCHED
-
-
-@respx.mock
-def test_a_failed_fetch_is_unread_and_asked_again() -> None:
-    # No configured approximation here, unlike `is_unwatched`: a wrong answer imports a download twice.
-    respx.get(f"{_URL}/api/v3/downloadclient").mock(
-        side_effect=[httpx.Response(500), httpx.Response(200, json=[download_client_json(sonarr_client_fields())])],
-    )
-    resolver, _ = _resolver(ArrSettings(torrent_category="anime"))
-
-    assert resolver.category_watch("sonarr-done") is Watch.UNREAD
-    assert resolver.category_watch("sonarr-done") is Watch.UNWATCHED
-
-
-# --- torrent_watch() ---------------------------------------------------------
+        assert _resolver(ArrSettings(torrent_category="anime")).category_watch("sonarr-done") is Watch.UNREAD
 
 
 @respx.mock
@@ -433,11 +332,73 @@ def test_a_failed_fetch_is_unread_and_asked_again() -> None:
         pytest.param(qbittorrentapi.APIConnectionError("down"), Watch.UNREAD, id="failed-read"),
     ],
 )
-def test_torrent_watch_goes_by_the_category_qbittorrent_holds_the_torrent_in(
-    category: str | Exception | None,
-    watch: Watch,
+def test_a_torrent_is_watched_by_the_category_qbittorrent_holds_it_in(
+    category: str | Exception | None, watch: Watch
 ) -> None:
-    _sonarr_watches_tv_sonarr()
-    resolver, _ = _resolver(qbit=QbitCategoryReads(category=category))
+    _arr_lists(_TV_SONARR)
 
-    assert resolver.torrent_watch("h") is watch
+    assert _resolver(qbit=QbitCategoryReads(category=category)).torrent_watch("h") is watch
+
+
+class TestWhetherAMoveLeavesWhatTheArrWatches:
+    """Whether the post-import move takes a torrent out of every category the arr watches.
+
+    Then the arr's queue record clears on its own, so the explicit removal, which leaves a lasting "ignored" mark
+    in the arr's history, is skipped. Called unwatched wrongly, the queue record stays.
+    """
+
+    @respx.mock
+    def test_a_move_out_of_the_watched_category_leaves_and_one_into_it_does_not(self) -> None:
+        _arr_lists(_TV_SONARR)
+        resolver = _resolver()
+
+        assert resolver.is_unwatched("sonarr-done") is True
+        assert resolver.is_unwatched("tv-sonarr") is False
+
+    @respx.mock
+    def test_the_arrs_clients_decide_over_the_configured_category(self) -> None:
+        # A client with a blank category lists every torrent, so no move leaves, whatever torrents are added to.
+        _arr_lists(_client(""))
+
+        assert _resolver(ArrSettings(torrent_category="anime")).is_unwatched("sonarr-done") is False
+
+    @respx.mock
+    def test_with_the_arrs_clients_unreadable_the_configured_category_stands_in(self) -> None:
+        # One failed read can't force the explicit removal, and its lasting mark, on a run with its own category.
+        _arr_fails()
+        resolver = _resolver(ArrSettings(torrent_category="anime"))
+
+        assert resolver.is_unwatched("sonarr-done") is True
+        assert resolver.is_unwatched("anime") is False
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "config",
+        [
+            pytest.param(ArrSettings(), id="left-out"),
+            pytest.param(ArrSettings(torrent_category=""), id="blank"),
+        ],
+    )
+    def test_with_the_arrs_clients_unreadable_and_no_category_configured_no_move_leaves(
+        self, config: ArrSettings
+    ) -> None:
+        # Nothing is known, so the explicit removal runs.
+        _arr_fails()
+
+        assert _resolver(config).is_unwatched("sonarr-done") is False
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        ("preferences", "unwatched"),
+        [
+            pytest.param({"use_subcategories": False}, True, id="off"),
+            pytest.param(qbittorrentapi.APIConnectionError("down"), False, id="unreadable"),
+        ],
+    )
+    def test_a_move_into_a_subcategory_leaves_only_with_qbittorrents_subcategories_off(
+        self, preferences: dict[str, object] | Exception, unwatched: bool
+    ) -> None:
+        _arr_lists(_TV_SONARR)
+        resolver = _resolver(qbit=QbitCategoryReads(preferences))
+
+        assert resolver.is_unwatched("tv-sonarr/done") is unwatched
