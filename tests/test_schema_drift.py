@@ -1,12 +1,11 @@
 # pyright: strict
 """Drift net: pearlarr's boundary models vs the vendored Sonarr/Radarr OpenAPI captures.
 
-Every `arr_models` model that mirrors an arr resource
-is pinned to its component in `schemas/sonarr.schema` / `schemas/radarr.schema`:
-each declared field's wire name must exist in the component's `properties`, and
-the `QualitySource` vocabulary must match the schema enum. A regen of the
-captures (see `schemas/README.md`) that renames or drops a consumed property
-fails here, naming the model.field and component.
+Every `arr_models` model is pinned to its component in `schemas/sonarr.schema` / `schemas/radarr.schema`, or
+named in `UNPINNED` with why it has none. Each declared field's wire name must exist in the component's
+`properties`, and the `QualitySource` vocabulary must match the schema enum. A regen of the captures (see
+`schemas/README.md`) that renames or drops a consumed property fails here, naming the model, the field and the
+component.
 
 Scope: declared fields only. The `WireModel` write bodies get the same check.
 Their `extra="allow"` passthrough of undeclared keys is out of scope by design
@@ -22,9 +21,13 @@ import pytest
 from pydantic import AliasChoices, AliasPath, BaseModel
 from pydantic.fields import FieldInfo
 
+from pearlarr import arr_models
 from pearlarr.arr_models import (
     AlternateTitle,
+    CommandBody,
+    CommandFile,
     CommandResource,
+    DownloadClientConfig,
     DownloadClientField,
     DownloadClientRecord,
     HistoryPage,
@@ -44,6 +47,7 @@ from pearlarr.arr_models import (
     RadarrMovie,
     RemotePathMapping,
     Revision,
+    SeasonTypeCount,
     SonarrEpisode,
     SonarrEpisodeFile,
     SonarrHistoryRecord,
@@ -86,15 +90,9 @@ class _Schema:
 
         node = self.component(component)
         for step in path.path:
-            if isinstance(step, int):
-                # An int step indexes an array: descend into items, no property lookup.
-                items = node.get("items")
-                if not is_json_obj(items):
-                    return f"step {step} indexes a non-array node"
-                node = self._deref(items)
-                continue
             props = node.get("properties")
-            if not is_json_obj(props) or step not in props:
+            # No model reads through an array index, so an index step is a problem like a missing name.
+            if not is_json_obj(props) or not isinstance(step, str) or step not in props:
                 return f"no property {step!r} on the walked node"
             node = self._deref(props[step])
         return None
@@ -144,11 +142,18 @@ _SONARR: Final = ("sonarr",)
 _RADARR: Final = ("radarr",)
 _BOTH: Final = ("sonarr", "radarr")
 
-# Every arr_models model that mirrors an arr resource. Deliberately absent:
-# the AniList models and seadex_dict dataclasses (not arr wire shapes), and
-# CommandBody/CommandFile - POST /command bodies are polymorphic (the
-# ManualImportCommand payload) and the spec's Command component models only the
-# generic envelope, so there is no schema contract to check them against.
+# The models with no component to check against.
+UNPINNED: Final[frozenset[type[BaseModel]]] = frozenset(
+    {
+        # A POST /command body is polymorphic (the ManualImportCommand payload), and the spec's Command component
+        # models only the generic envelope.
+        CommandBody,
+        CommandFile,
+        # Sonarr v5's, and the capture is v4's.
+        SeasonTypeCount,
+    }
+)
+
 ROSTER: Final = (
     # `seasonType` / `seasonTypes` are Sonarr v5's, and the capture is v4's. `seasonType` defaults to the aired
     # order v4 numbers by, and the empty `seasonTypes` is how the order fetch tells v4 apart.
@@ -164,6 +169,7 @@ ROSTER: Final = (
     Spec(QueueRecord, "QueueResource", _SONARR),
     Spec(HistoryPage, "HistoryResourcePagingResource", _SONARR),
     Spec(RemotePathMapping, "RemotePathMappingResource", _SONARR),
+    Spec(DownloadClientConfig, "DownloadClientConfigResource", _SONARR),
     # `files` reads AliasPath(body -> files): a runtime echo of the polymorphic
     # command body, which the generic Command component doesn't model.
     Spec(CommandResource, "CommandResource", _SONARR, exempt=frozenset({"files"})),
@@ -188,17 +194,30 @@ def _spec_id(spec: Spec) -> str:
     return spec.model.__name__
 
 
+def test_every_arr_model_is_pinned_or_named_as_unpinned() -> None:
+    defined = {
+        model
+        for model in vars(arr_models).values()
+        if isinstance(model, type) and issubclass(model, BaseModel) and model.__module__ == arr_models.__name__
+    }
+    assert defined == {spec.model for spec in ROSTER} | UNPINNED
+
+
 @pytest.mark.parametrize("spec", ROSTER, ids=_spec_id)
-def test_declared_fields_exist_in_schema(spec: Spec) -> None:
-    """Every declared field's wire name resolves in the mapped component(s)."""
+def test_only_the_exempt_fields_lack_a_property_in_the_schema(spec: Spec) -> None:
+    """Every declared field's wire name resolves in the mapped component(s), and no exempt one does.
+
+    An exempt field the schema has is an exemption to delete: left in, a later rename of it would pass.
+    """
 
     for schema_name in spec.schemas:
         schema = _SCHEMAS[schema_name]
-        for field_name, info in spec.model.model_fields.items():
-            if field_name in spec.exempt:
-                continue
-            problem = schema.field_problem(spec.component, field_name, info)
-            assert problem is None, f"{spec.model.__name__}.{field_name} -> {schema.name}:{spec.component}: {problem}"
+        problems = {
+            field_name: problem
+            for field_name, info in spec.model.model_fields.items()
+            if (problem := schema.field_problem(spec.component, field_name, info)) is not None
+        }
+        assert set(problems) == spec.exempt, f"{spec.model.__name__} -> {schema.name}:{spec.component}: {problems}"
 
 
 def test_history_data_backs_the_reason_lift() -> None:
