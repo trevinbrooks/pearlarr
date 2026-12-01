@@ -16,9 +16,10 @@ from rich.console import Console
 
 from pearlarr.config import LogFormat
 from pearlarr.console_features import console_of
-from pearlarr.log import RichConsoleHandler, apply_log_level, resolve_console_format, setup_logger
+from pearlarr.log import LOG_NAME, RichConsoleHandler, apply_log_level, resolve_console_format, setup_logger
+from pearlarr.output import Diagnostic, Severity, install_bridge
 
-from .fakes import AsciiStringIO, TtyStringIO, strip_ansi
+from .fakes import AsciiStringIO, TtyStringIO, install_recording_hub, strip_ansi
 
 # `setup_logger` works on the app logger itself. The fixture puts back what it changes.
 pytestmark = pytest.mark.usefixtures("app_logger")
@@ -164,15 +165,20 @@ class TestWhatNoRunReaches:
 
         assert console_of(setup_logger("INFO", "auto")) is not None
 
-    def test_a_level_name_the_setup_doesnt_know_means_info_and_a_complaint(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        stdout = io.StringIO()
-        monkeypatch.setattr(sys, "stdout", stdout)
+    def test_a_level_name_the_setup_doesnt_know_means_info_and_a_complaint(self) -> None:
+        # The hub and the bridge first, as in a run, so the complaint goes where a run's lines go.
+        recording = install_recording_hub()
+        install_bridge()
 
-        logger = setup_logger("VERBOSE", "rich")
+        logger = setup_logger("VERBOSE", "plain")
 
-        assert (logger.level, strip_ansi(stdout.getvalue())) == (
+        assert (logger.level, recording.events) == (
             logging.INFO,
-            "‼ Invalid log level 'VERBOSE' - defaulting to 'INFO'\n",
+            [
+                Diagnostic(
+                    severity=Severity.CRITICAL,
+                    message="Invalid log level 'VERBOSE' - defaulting to 'INFO'",
+                    origin=LOG_NAME,
+                ),
+            ],
         )
