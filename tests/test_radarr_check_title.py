@@ -20,7 +20,10 @@ from .title_check_builders import FakeRunServices, radarr_checking, seadex_group
 
 
 class TestRadarrCheckTitle:
-    """A movie's check stops on no SeaDex entry, a cached title or no releases. A grab carries its files to the plan."""
+    """A movie's check stops on no SeaDex entry, a cached title, no releases or a pick that chose no group.
+
+    A grab carries its files to the plan.
+    """
 
     def test_radarr_title_with_no_seadex_entry_grabs_nothing_and_owes_no_pause(self) -> None:
         run = FakeRunServices()
@@ -105,6 +108,17 @@ class TestRadarrCheckTitle:
         strat.check_title(RadarrMovie(id=1, title="Title"), 5, TitleMapping(anilist_id=5))
 
         assert len(run.interactive_calls) == prompts
+
+    def test_a_pick_that_chose_no_group_ends_the_check_before_the_plan(self) -> None:
+        # Going on would end at the grab, which caches the title, and a fumbled answer has to be asked for again.
+        run = FakeRunServices(
+            prologue_entry=make_entry_record(), seadex_dict=seadex_groups("GroupA", "GroupB"), interactive_result={}
+        )
+        strat = radarr_checking(run, interactive=True)
+
+        strat.check_title(RadarrMovie(id=1, title="Title"), 5, TitleMapping(anilist_id=5))
+
+        assert (run.invalid_selection_skips, run.plan_grabs_calls, run.grab_requests) == (1, [], [])
 
 
 class TestRadarrCheckTitlePendingImportUpdates:
