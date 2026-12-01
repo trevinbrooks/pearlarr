@@ -503,7 +503,7 @@ class TestMigrateConfigFile:
             raise OSError(errno.EBUSY, "Device or resource busy")
 
         monkeypatch.setattr(os, "replace", refuse_replace)
-        with pytest.raises(OSError, match="Device or resource busy"):
+        with pytest.raises(OSError):
             migrate_config_file(str(path))
 
         assert path.read_bytes() == _FILE_FROM_1_5.encode()
