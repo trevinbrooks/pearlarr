@@ -15,29 +15,33 @@ boot flow, bridge, hub and renderer.
 """
 
 import logging
+import sqlite3
 import sys
 import warnings
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar, override
+from typing import override
 
 import pytest
 
 from pearlarr.boot_flow import BootFlow
+from pearlarr.config import LogFormat
 from pearlarr.log import LOG_NAME, apply_log_level, setup_logger
 from pearlarr.output import (
     Diagnostic,
     Event,
     FileLogRenderer,
     HubBridgeHandler,
-    NullRenderer,
     OutputHub,
     Renderer,
     RichRenderer,
+    ScheduledRunStarted,
     Severity,
     attributed_message,
     current_hub,
+    emit_to_hub,
     install_bridge,
     install_hub,
     is_first_party,
@@ -47,16 +51,32 @@ from pearlarr.output import (
 
 from .fakes import RecordingRenderer, TtyStringIO, strip_ansi
 
+# Installing the bridge turns the app logger's propagation off. `app_logger` puts it back after each test.
+pytestmark = pytest.mark.usefixtures("app_logger")
 
-@pytest.fixture
-def bridged(app_logger: logging.Logger) -> Generator[tuple[RecordingRenderer, logging.Logger]]:
-    """A recording hub bridged to the real root + app loggers, torn down after."""
+# A library's logger under a name of this file's own. Like a real library's, it has no level of its own.
+_LIBRARY = "bridge_test_library"
 
-    recorder = RecordingRenderer()
-    install_hub(OutputHub([recorder]))
+# Real lines: httpcore's connect line at DEBUG, urllib3's full pool at WARNING.
+_CONNECT_LINE = (
+    "connect_tcp.started host='sonarr.example' port=8989 local_address=None timeout=30.0 socket_options=None"
+)
+_POOL_FULL_LINE = "Connection pool is full, discarding connection: sonarr.example. Connection pool size: 10"
+
+
+def _start_run(hub: OutputHub, level: str, console_format: LogFormat = "plain") -> None:
+    """Wire logging as a run does: the hub and the bridge once a process, then the run's own setup."""
+
+    install_hub(hub)
     install_bridge()
-    yield recorder, app_logger
-    uninstall_bridge()
+    _begin_run(hub, level, console_format)
+
+
+def _begin_run(hub: OutputHub, level: str, console_format: LogFormat) -> None:
+    """What each run does: set the logger up at the run's level, then hand the logger's level to the hub."""
+
+    logger = setup_logger(log_level=level, console_format=console_format)
+    hub.begin_run(console_format=console_format, level=logger.level)
 
 
 def _third_party(name: str, level: int = logging.DEBUG) -> logging.Logger:
@@ -69,284 +89,184 @@ def _third_party(name: str, level: int = logging.DEBUG) -> logging.Logger:
     return logger
 
 
-# --- the adoption table -------------------------------------------------------------
+# --- which lines the hub gets ----------------------------------------------------------
 
 
-class TestAdoption:
-    """Pins the bridge's adoption table: visible vs `file_only`, by origin, level config, and dispatch reentrancy."""
+@dataclass(frozen=True, slots=True)
+class _Logged:
+    """A line logged in a run at `run_level`, through the logger named `logger`, at `level`."""
 
-    def test_first_party_plain_warning_is_adopted(self, bridged: tuple[RecordingRenderer, logging.Logger]) -> None:
-        recorder, logger = bridged
+    run_level: str
+    logger: str
+    level: int
 
-        logger.warning("watch out")
 
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic == Diagnostic(severity=Severity.WARNING, message="watch out", origin=LOG_NAME)
+# The bridge goes by a line's level and logger, never its words, so the table logs one line throughout.
+_TABLE_LINE = "checking the download client"
 
-    def test_first_party_info_at_the_configured_level_adopts_visible(
-        self, bridged: tuple[RecordingRenderer, logging.Logger]
+
+class TestWhichLinesTheHubGets:
+    """A warning or worse is shown, whoever logs it.
+
+    At or above the run's level our lines are shown, and a library's info and debug lines go to the log file only
+    unless the run is at DEBUG. Below the run's level the hub gets nothing. Our own lines are all debug lines, so they
+    reach the bridge only in a run at DEBUG.
+    """
+
+    @pytest.mark.parametrize(
+        ("logged", "hub_gets"),
+        [
+            pytest.param(
+                _Logged("INFO", _LIBRARY, logging.INFO),
+                Diagnostic(severity=Severity.INFO, message=_TABLE_LINE, origin=_LIBRARY, file_only=True),
+                id="info-run-library-info-file-only",
+            ),
+            pytest.param(
+                _Logged("INFO", _LIBRARY, logging.WARNING),
+                Diagnostic(severity=Severity.WARNING, message=_TABLE_LINE, origin=_LIBRARY),
+                id="info-run-library-warning-shown",
+            ),
+            pytest.param(
+                _Logged("INFO", _LIBRARY, logging.ERROR),
+                Diagnostic(severity=Severity.ERROR, message=_TABLE_LINE, origin=_LIBRARY),
+                id="info-run-library-error-shown",
+            ),
+            pytest.param(
+                _Logged("INFO", _LIBRARY, logging.CRITICAL),
+                Diagnostic(severity=Severity.CRITICAL, message=_TABLE_LINE, origin=_LIBRARY),
+                id="info-run-library-critical-shown",
+            ),
+            pytest.param(
+                _Logged("DEBUG", _LIBRARY, logging.DEBUG),
+                Diagnostic(severity=Severity.DEBUG, message=_TABLE_LINE, origin=_LIBRARY),
+                id="debug-run-library-debug-shown",
+            ),
+            pytest.param(
+                _Logged("DEBUG", _LIBRARY, logging.INFO),
+                Diagnostic(severity=Severity.INFO, message=_TABLE_LINE, origin=_LIBRARY),
+                id="debug-run-library-info-shown",
+            ),
+            pytest.param(
+                _Logged("DEBUG", LOG_NAME, logging.DEBUG),
+                Diagnostic(severity=Severity.DEBUG, message=_TABLE_LINE, origin=LOG_NAME),
+                id="debug-run-our-debug-shown",
+            ),
+        ],
+    )
+    def test_a_line_is_shown_or_kept_for_the_file_by_its_level_and_logger(
+        self, logged: _Logged, hub_gets: Diagnostic
     ) -> None:
-        """An INFO straggler at INFO config (the bridged hub's default) adopts visible.
+        recorder = RecordingRenderer()
+        _start_run(OutputHub([recorder]), logged.run_level)
 
-        The bridge is the record's only console route on every renderer, so
-        at-level visibility is uniform - the old rich/plain split is gone.
+        logging.getLogger(logged.logger).log(logged.level, _TABLE_LINE)
+
+        assert recorder.of_type(Diagnostic) == [hub_gets]
+
+    def test_a_line_below_the_runs_level_is_dropped_though_its_library_set_a_lower_level(self) -> None:
+        """A logger with no level of its own never makes a line below the run's level, so the bridge never sees it.
+
+        A library that set its own lower level is the one way such a line reaches the bridge.
         """
 
-        recorder, logger = bridged
+        recorder = RecordingRenderer()
+        _start_run(OutputHub([recorder]), "INFO")
+        library = logging.getLogger("bridge_test_library_with_its_own_level")
+        library.setLevel(logging.DEBUG)
 
-        logger.info("checking Frieren")
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert (diagnostic.severity, diagnostic.file_only) == (Severity.INFO, False)
-
-    def test_first_party_sub_threshold_records_are_never_constructed(
-        self, bridged: tuple[RecordingRenderer, logging.Logger]
-    ) -> None:
-        """At INFO config, DEBUG chatter is dropped whole - like the third-party branch.
-
-        No renderer would keep a below-level record (the file log renderer thresholds
-        at the same configured level), so a file_only Diagnostic is not built.
-        """
-
-        recorder, logger = bridged
-
-        logger.debug("cache hit")
+        library.debug(_CONNECT_LINE)
 
         assert recorder.of_type(Diagnostic) == []
 
-    def test_first_party_sub_warning_visible_at_debug_config_on_a_plain_renderer(
-        self, app_logger: logging.Logger
-    ) -> None:
-        """At DEBUG config the bridge is a first-party record's ONLY console route, so DEBUG/INFO adopt visible."""
-
+    def test_a_python_warning_arrives_as_a_line_of_py_warnings(self) -> None:
         recorder = RecordingRenderer()
-        hub = OutputHub([recorder], console_factory=lambda console_format: NullRenderer())
-        hub.begin_run(console_format="plain", level=logging.DEBUG)
-        install_hub(hub)
-        install_bridge()
+        _start_run(OutputHub([recorder]), "INFO")
 
-        try:
-            app_logger.debug("cache hit")
-            app_logger.info("checking Frieren")
-        finally:
-            uninstall_bridge()
-
-        assert [(d.severity, d.file_only) for d in recorder.of_type(Diagnostic)] == [
-            (Severity.DEBUG, False),
-            (Severity.INFO, False),
-        ]
-
-    def test_first_party_sub_warning_visible_at_debug_config_under_rich(self, app_logger: logging.Logger) -> None:
-        """The live console is no exception: `RichConsoleHandler` stands down while a bridge is installed.
-
-        The bridge-adopted Diagnostic is the record's only console route, and
-        the renderer's open scopes own its position (no producer-baked indent).
-        """
-
-        recorder = RecordingRenderer()
-        hub = OutputHub([recorder], console_factory=lambda console_format: NullRenderer())
-        hub.begin_run(console_format="rich", level=logging.DEBUG)
-        install_hub(hub)
-        install_bridge()
-
-        try:
-            app_logger.debug("cache hit")
-        finally:
-            uninstall_bridge()
+        with warnings.catch_warnings():
+            # The suite turns warnings into errors. A run lets them through.
+            warnings.simplefilter("always")
+            warnings.warn("The 'app' shortcut is now deprecated.", DeprecationWarning, stacklevel=1)
 
         (diagnostic,) = recorder.of_type(Diagnostic)
-        assert not diagnostic.file_only
+        assert diagnostic.origin == "py.warnings"
+        assert "DeprecationWarning: The 'app' shortcut is now deprecated." in diagnostic.message
 
-    def test_third_party_adopts_all_levels_visible_at_configured_debug(self, app_logger: logging.Logger) -> None:
-        """At a configured DEBUG, the early-out never fires and nothing is demoted to `file_only`.
 
-        The hub is a library record's only console route.
-        """
+# --- what a line carries ---------------------------------------------------------------
 
-        del app_logger
+
+class TestReadingALine:
+    """The hub gets a line's message with its arguments filled in, its logger's name and its traceback.
+
+    Reading it changes nothing for the code that logged it.
+    """
+
+    def test_a_line_logged_with_an_exception_carries_its_traceback(self) -> None:
         recorder = RecordingRenderer()
-        hub = OutputHub([recorder])
-        hub.set_level(logging.DEBUG)
-        install_hub(hub)
-        install_bridge()
-        library = _third_party("bridge-test-httpx")
+        _start_run(OutputHub([recorder]), "DEBUG")
 
         try:
-            library.debug("d")
-            library.info("i")
-            library.warning("w")
-            library.error("e")
-            library.critical("c")
-        finally:
-            uninstall_bridge()
-
-        diagnostics = recorder.of_type(Diagnostic)
-        assert [d.severity for d in diagnostics] == [
-            Severity.DEBUG,
-            Severity.INFO,
-            Severity.WARNING,
-            Severity.ERROR,
-            Severity.CRITICAL,
-        ]
-        assert {d.origin for d in diagnostics} == {"bridge-test-httpx"}
-        assert all(not d.file_only for d in diagnostics)
-
-    def test_sub_threshold_third_party_records_are_never_constructed(
-        self, bridged: tuple[RecordingRenderer, logging.Logger]
-    ) -> None:
-        """The early-out drops sub-threshold third-party records before construction.
-
-        Below WARNING and below the hub's level (INFO here), a third-party
-        record is dropped before adoption - not constructed, not counted.
-        INFO itself adopts file_only (the file keeps the forensics. stdout
-        loses library chatter at INFO+).
-        """
-
-        recorder, _logger = bridged
-        library = _third_party("bridge-test-quiet")
-
-        library.debug("handshake bytes")
-        library.info("handshake ok")
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.severity is Severity.INFO
-        assert diagnostic.message == "handshake ok"
-        assert diagnostic.file_only
-
-    def test_third_party_warning_adopts_visible(self, bridged: tuple[RecordingRenderer, logging.Logger]) -> None:
-        recorder, _logger = bridged
-
-        _third_party("bridge-test-loud").warning("flaky pool")
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.severity is Severity.WARNING
-        assert not diagnostic.file_only
-
-    def test_exc_info_becomes_a_captured_trace(self, bridged: tuple[RecordingRenderer, logging.Logger]) -> None:
-        recorder, logger = bridged
-
-        try:
-            raise ValueError("boom")
-        except ValueError:
-            logger.error("sync failed", exc_info=True)
+            raise sqlite3.OperationalError("database or disk is full")
+        except sqlite3.OperationalError:
+            logging.getLogger(LOG_NAME).debug("Mappings database rebuild cause:", exc_info=True)
 
         (diagnostic,) = recorder.of_type(Diagnostic)
         assert diagnostic.trace is not None
-        assert "ValueError: boom" in diagnostic.trace.plain
+        assert diagnostic.trace.plain.splitlines()[-1] == "sqlite3.OperationalError: database or disk is full"
 
-    def test_adoption_never_mutates_the_record(self) -> None:
-        """Adoption keeps the `caplog` record byte-identical to the original.
+    def test_reading_a_line_leaves_its_record_as_it_was(self) -> None:
+        """Every other handler on the logger reads the same record, so the bridge only reads it.
 
-        The bridge constructs a new event and hands back the record
-        unmodified - no attribute added, consumed or flattened.
+        The record is built by hand so the test holds it before and after.
         """
 
         recorder = RecordingRenderer()
         install_hub(OutputHub([recorder]))
-        bridge = HubBridgeHandler()
-        record = logging.LogRecord("bridge-test-mutation", logging.WARNING, __file__, 1, "flaky %s", ("pool",), None)
-        snapshot = dict(record.__dict__)
+        record = logging.LogRecord(
+            _LIBRARY,
+            logging.WARNING,
+            __file__,
+            1,
+            "Connection pool is full, discarding connection: %s. Connection pool size: %s",
+            ("sonarr.example", 10),
+            None,
+        )
+        before = dict(record.__dict__)
 
-        bridge.handle(record)
+        HubBridgeHandler().handle(record)
 
-        assert record.__dict__ == snapshot
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.message == "flaky pool"
+        assert record.__dict__ == before
+        assert recorder.of_type(Diagnostic) == [
+            Diagnostic(severity=Severity.WARNING, message=_POOL_FULL_LINE, origin=_LIBRARY)
+        ]
 
-    def test_capture_warnings_adopts_the_warnings_module(
-        self, bridged: tuple[RecordingRenderer, logging.Logger]
-    ) -> None:
-        recorder, _logger = bridged
+    def test_a_line_whose_message_cant_be_made_doesnt_break_the_code_that_logged_it(self) -> None:
+        """A library's own bug: a word where its format wants a number.
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("always")
-            warnings.warn("dusty corner", UserWarning, stacklevel=1)
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.origin == "py.warnings"
-        assert "dusty corner" in diagnostic.message
-
-    def test_reentrant_records_downgrade_to_file_only(self, app_logger: logging.Logger) -> None:
-        """A record fired from inside hub dispatch (renderer/SIGTERM logging) is adopted file-only.
-
-        No position from the open scopes is taken mid-reduction.
+        The record goes to the bridge directly: logged for real, pytest's own handler on the root logger would raise
+        on it first.
         """
 
         recorder = RecordingRenderer()
-        install_hub(OutputHub([recorder, _MidDispatchLogger("bridge-test-reentrant")]))
-        install_bridge()
-        try:
-            app_logger.warning("outer")
-        finally:
-            uninstall_bridge()
+        install_hub(OutputHub([recorder]))
+        record = logging.LogRecord(_LIBRARY, logging.WARNING, __file__, 1, "%d items", ("many",), None)
 
-        outer, inner = recorder.of_type(Diagnostic)
-        assert outer.message == "outer"
-        assert not outer.file_only
-        assert inner.origin == "bridge-test-reentrant"
-        assert inner.file_only
+        HubBridgeHandler().handle(record)
 
-    def test_reentrant_records_downgrade_on_a_producer_entered_drain(self, app_logger: logging.Logger) -> None:
-        """N2 holds for EVERY drain.
-
-        A renderer logging while a DIRECT producer emit (reporter/`hub_note`
-        - the majority path) drives dispatch is adopted file-only too. The
-        hub's own drain-lock read decides, not bridge-private state that only its
-        own emits used to set.
-        """
-
-        del app_logger
-        recorder = RecordingRenderer()
-        hub = OutputHub([recorder, _MidDispatchLogger("bridge-test-producer-drain")])
-        install_hub(hub)
-        install_bridge()
-        try:
-            hub.emit(Diagnostic(severity=Severity.WARNING, message="outer", origin=LOG_NAME))
-        finally:
-            uninstall_bridge()
-
-        outer, inner = recorder.of_type(Diagnostic)
-        assert outer.message == "outer"
-        assert inner.origin == "bridge-test-producer-drain"
-        assert inner.file_only
-
-    def test_a_hub_swap_repoints_the_bridge_without_a_reinstall(self, app_logger: logging.Logger) -> None:
-        """The bridge resolves the hub through the registry per record.
-
-        An `install_hub` swap must never orphan it onto the closed old hub
-        (silent loss of every third-party WARNING/ERROR).
-        """
-
-        del app_logger
-        first, second = RecordingRenderer(), RecordingRenderer()
-        install_hub(OutputHub([first]))
-        install_bridge()
-        try:
-            install_hub(OutputHub([second]))  # closes the first hub, NO re-install
-            _third_party("bridge-test-swap").warning("flaky pool")
-        finally:
-            uninstall_bridge()
-
-        assert first.of_type(Diagnostic) == []
-        (diagnostic,) = second.of_type(Diagnostic)
-        assert diagnostic.message == "flaky pool"
+        assert recorder.of_type(Diagnostic) == []
 
 
-class _MidDispatchLogger(Renderer):
-    """A renderer that logs a third-party record from inside handle (once)."""
+# --- a line logged while the hub is busy ------------------------------------------------
 
-    writes_file_only: ClassVar[bool] = False
 
-    def __init__(self, logger_name: str) -> None:
-        self._name = logger_name
-        self._fired = False
+class _LogsWhileRendering(Renderer):
+    """A renderer that calls into a library which logs a warning as it renders an event."""
 
     @override
     def handle(self, event: Event, when: float) -> None:
-        del when
-        if isinstance(event, Diagnostic) and not event.file_only and not self._fired:
-            self._fired = True
-            logging.getLogger(self._name).warning("from inside dispatch")
+        # Not on a Diagnostic, so the warning it logs doesn't set it off again.
+        if not isinstance(event, Diagnostic):
+            logging.getLogger(_LIBRARY).warning(_POOL_FULL_LINE)
 
     @override
     def begin_run(self) -> None:
@@ -361,53 +281,15 @@ class _MidDispatchLogger(Renderer):
         pass
 
 
-# --- the root-logger gate (setup_logger opens it for the bridge) -----------------------
+def test_a_line_logged_while_the_hub_hands_out_an_event_goes_to_the_file_only() -> None:
+    recorder = RecordingRenderer()
+    _start_run(OutputHub([recorder, _LogsWhileRendering()]), "INFO")
 
+    emit_to_hub(ScheduledRunStarted(number=2))
 
-class TestRootGate:
-    """A self-silent (NOTSET) library logger defers to the ROOT level.
-
-    stdlib's WARNING default would drop its sub-WARNING records before the
-    bridge runs.
-    """
-
-    def test_third_party_info_reaches_the_bridge_at_info_config(self, app_logger: logging.Logger) -> None:
-        del app_logger
-        recorder = RecordingRenderer()
-        install_hub(OutputHub([recorder]))
-        install_bridge()
-        setup_logger(log_level="INFO", console_format="plain")
-        library = _third_party("bridge-test-rootgate-info", level=logging.NOTSET)
-
-        try:
-            library.debug("handshake bytes")  # below root INFO: never constructed
-            library.info("handshake ok")
-        finally:
-            uninstall_bridge()
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.severity is Severity.INFO
-        assert diagnostic.message == "handshake ok"
-        assert diagnostic.file_only
-
-    def test_third_party_debug_reaches_the_bridge_visible_at_debug_config(self, app_logger: logging.Logger) -> None:
-        del app_logger
-        recorder = RecordingRenderer()
-        hub = OutputHub([recorder])
-        hub.set_level(logging.DEBUG)
-        install_hub(hub)
-        install_bridge()
-        setup_logger(log_level="DEBUG", console_format="plain")
-        library = _third_party("bridge-test-rootgate-debug", level=logging.NOTSET)
-
-        try:
-            library.debug("handshake bytes")
-        finally:
-            uninstall_bridge()
-
-        (diagnostic,) = recorder.of_type(Diagnostic)
-        assert diagnostic.severity is Severity.DEBUG
-        assert not diagnostic.file_only
+    assert recorder.of_type(Diagnostic) == [
+        Diagnostic(severity=Severity.WARNING, message=_POOL_FULL_LINE, origin=_LIBRARY, file_only=True)
+    ]
 
 
 # --- install lifecycle ----------------------------------------------------------------
