@@ -1,7 +1,4 @@
-# pyright: strict, reportPrivateUsage=false
-# reportPrivateUsage: the template-grammar pin is white-box by design - it
-# guards private wiring (template grammar) that a mis-migration would only
-# reveal in the field.
+# pyright: strict
 """The config schema-migration chain, the template splice, and the file rewrite.
 
 `tests/test_config.py::TestSchemaMigration` pins the load-path integration
@@ -19,7 +16,6 @@ import yaml
 from pydantic import ValidationError
 
 from pearlarr import config as config_mod
-from pearlarr import config_migrations
 from pearlarr.boundary import Json
 from pearlarr.config import (
     AppConfig,
@@ -318,68 +314,50 @@ class TestMigrateMapping:
 
 
 class TestRenderMigratedConfig:
-    """The splice keeps the template's docs and defaults. Explicit values take over their lines."""
+    """A migrated config rendered into the starter template: its values on their keys' lines, every other line kept."""
 
-    def test_unset_keys_keep_the_template_lines(self) -> None:
-        rendered = render_migrated_config(starter_template_text(), {"config_version": CONFIG_VERSION})
-        # Sample defaults and docs comments survive untouched.
-        assert "  verify_ssl: true" in rendered
-        assert "# API key of the instance" in rendered
-        assert f"config_version: {CONFIG_VERSION}" in rendered
+    def test_a_config_that_sets_one_field_gives_the_template_with_only_that_line_changed(self) -> None:
+        template = starter_template_text()
+        config: dict[str, Json] = {"config_version": CONFIG_VERSION, "imports": {"wait_mode": "deferred"}}
 
-    def test_explicit_values_round_trip_through_yaml(self) -> None:
-        mapping: dict[str, Json] = {
-            "config_version": CONFIG_VERSION,
-            "sonarr": {"url": "http://s:8989", "api_key": "key: with colon", "verify_ssl": False},
-            "qbittorrent": {"tags": ["anime", "seadex"], "options": {"REQUESTS_ARGS": {"timeout": 5}}},
-            "imports": {"languages_dual": [], "default_quality": None},
+        rendered = render_migrated_config(template, config)
+
+        assert rendered == template.replace("  wait_mode: blocking\n", "  wait_mode: deferred\n")
+
+    def test_every_key_in_the_template_takes_its_value_from_the_config(self) -> None:
+        # Each key gets a value of its own, so a template line the render passes over reads back as its sample. The
+        # render checks no value, so these needn't be settings a config could hold.
+        template = starter_template_text()
+        config: dict[str, Json] = {
+            top: {key: f"{top}.{key}" for key in fields} if is_json_obj(fields) else top
+            for top, fields in _read(template).items()
         }
-        parsed: object = yaml.safe_load(render_migrated_config(starter_template_text(), mapping))
-        assert is_json_obj(parsed)
-        assert parsed["config_version"] == CONFIG_VERSION
-        sonarr = parsed["sonarr"]
-        assert is_json_obj(sonarr)
-        # A value needing quoting is re-quoted, not corrupted. false overrides
-        # the template's sample `true`.
-        assert sonarr["api_key"] == "key: with colon"
-        assert sonarr["verify_ssl"] is False
-        qbit = parsed["qbittorrent"]
-        assert is_json_obj(qbit)
-        assert qbit["tags"] == ["anime", "seadex"]
-        assert qbit["options"] == {"REQUESTS_ARGS": {"timeout": 5}}
-        imports = parsed["imports"]
-        assert is_json_obj(imports)
-        # An explicit empty list and an explicit blank both survive as themselves.
-        assert imports["languages_dual"] == []
-        assert imports["default_quality"] is None
 
-    def test_long_and_multiline_scalars_survive_the_splice(self) -> None:
-        # yaml.safe_dump folds plain scalars at ~80 columns. A single-line
-        # splice must never truncate (a password!) or emit an unparseable
-        # fragment. Line breaks force the escaped double-quoted style.
-        long_value = "word " * 30 + "end"
-        mapping: dict[str, Json] = {
-            "qbittorrent": {"password": long_value, "username": "line one\nline two"},
-        }
-        parsed: object = yaml.safe_load(render_migrated_config(starter_template_text(), mapping))
-        assert is_json_obj(parsed)
-        qbit = parsed["qbittorrent"]
-        assert is_json_obj(qbit)
-        assert qbit["password"] == long_value
-        assert qbit["username"] == "line one\nline two"
+        assert _read(render_migrated_config(template, config)) == config
 
-    def test_every_template_line_matches_a_splice_shape(self) -> None:
-        # The splice regexes encode the generator's line grammar (top-level
-        # keys, two-space fields, comments, blanks). A generator format change
-        # (wider indent, block defaults, new line shapes) must fail HERE, not
-        # silently stop matching and revert user values to template defaults.
-        for line in starter_template_text().splitlines():
-            assert (
-                not line.strip()
-                or line.lstrip().startswith("#")
-                or config_migrations._TOP_KEY.match(line)
-                or config_migrations._FIELD_KEY.match(line)
-            ), f"template line matches no splice shape: {line!r}"
+    @pytest.mark.parametrize(
+        ("group", "key", "value"),
+        [
+            pytest.param("sonarr", "verify_ssl", False, id="false-over-the-sample-true"),
+            pytest.param("imports", "wait_mode", None, id="blank-over-the-sample-blocking"),
+            # An empty category means no category, where a blank one takes the arr's own.
+            pytest.param("sonarr", "post_import_category", "", id="empty"),
+            pytest.param("qbittorrent", "options", {"REQUESTS_ARGS": {"timeout": 5}}, id="mapping"),
+            pytest.param("qbittorrent", "password", "hunter2: #1", id="needs-quotes"),
+            pytest.param(
+                "qbittorrent", "password", "correct horse battery staple " * 3 + "end", id="longer-than-a-line"
+            ),
+            # What a password written as a YAML `|` block reads as.
+            pytest.param("qbittorrent", "password", "hunter2\n", id="ending-in-a-line-break"),
+        ],
+    )
+    def test_a_value_reads_back_from_the_render_as_itself(self, group: str, key: str, value: Json) -> None:
+        config: dict[str, Json] = {"config_version": CONFIG_VERSION, group: {key: value}}
+
+        read = _read(render_migrated_config(starter_template_text(), config))[group]
+
+        assert is_json_obj(read)
+        assert read[key] == value
 
 
 class TestMigrateConfigFile:
