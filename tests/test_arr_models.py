@@ -11,8 +11,10 @@ from pearlarr.arr_models import (
     DownloadClientRecord,
     HistoryPage,
     HistoryRecord,
+    ManualImportCandidate,
     MatchedEpisode,
     ParsedFileInfo,
+    QueueRecord,
     SeasonTypeCount,
     SonarrEpisode,
     SonarrHistoryRecord,
@@ -291,6 +293,41 @@ def test_parsed_file_info_with_matched_replaces_only_the_matched_episodes() -> N
     )
 
 
+@pytest.mark.parametrize(
+    ("rejections", "reasons"),
+    [
+        pytest.param(
+            [{"reason": "Episode already imported", "type": "permanent"}],
+            ["Episode already imported"],
+            id="objects",
+        ),
+        pytest.param(["Sample file"], ["Sample file"], id="bare-text"),
+        pytest.param([{"reason": None, "type": "permanent"}], [None], id="an-object-with-no-reason"),
+        pytest.param(
+            [42, {"reason": "Sample file"}, None, ["nested"]], ["Sample file"], id="anything-else-left-out-alone"
+        ),
+        pytest.param(None, [], id="null"),
+    ],
+)
+def test_a_candidate_reads_each_rejections_reason(rejections: object, reasons: list[str | None]) -> None:
+    candidate = ManualImportCandidate.model_validate({"rejections": rejections})
+
+    assert [rejection.reason for rejection in candidate.rejections] == reasons
+
+
+def test_a_queue_row_keeps_what_it_can_read_beside_the_fields_it_cant() -> None:
+    row = QueueRecord.model_validate(
+        {
+            "seriesId": {"x": 1},
+            "downloadId": 123,
+            "trackedDownloadState": ["importing"],
+            "trackedDownloadStatus": "warning",
+        },
+    )
+
+    assert (row.series_id, row.download_id, row.state, row.status) == (0, None, None, "warning")
+
+
 def test_history_record_field_name_construction_matches_alias_parse() -> None:
     """Field-name kwargs (the tests/fakes idiom) build the same record the aliased wire parse does.
 
@@ -302,6 +339,23 @@ def test_history_record_field_name_construction_matches_alias_parse() -> None:
         {"id": 2, "date": "d", "seriesId": 5, "eventType": "grabbed", "downloadId": "A"},
     )
     assert by_name == from_wire
+
+
+@pytest.mark.parametrize(
+    ("ids", "item_id"),
+    [
+        pytest.param({"seriesId": 7}, 7, id="sonarrs-series-id"),
+        pytest.param({"movieId": 9}, 9, id="radarrs-movie-id"),
+        pytest.param({}, 0, id="neither"),
+        pytest.param({"seriesId": {"weird": True}}, 0, id="one-that-cant-be-read"),
+    ],
+)
+def test_a_history_row_reads_its_item_id_under_either_arrs_key(ids: dict[str, object], item_id: int) -> None:
+    """A row with no item id to read is kept with 0: the history checkpoint still moves past it, and it marks no title."""
+
+    record = HistoryRecord.model_validate({"id": 21, "date": "d", "eventType": "grabbed", **ids})
+
+    assert record == HistoryRecord(id=21, date="d", item_id=item_id, event_type="grabbed")
 
 
 def test_sonarr_history_record_reads_the_import_row_fields() -> None:

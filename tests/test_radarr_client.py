@@ -74,8 +74,7 @@ def test_movie_files_non_200_returns_empty_and_warns() -> None:
 def test_history_since_asks_for_the_records_alone() -> None:
     """Radarr's history read asks for every event since the date, with the movie flag off.
 
-    How each record reads, `movieId` as its item id included, is the model's (`test_arr_models`,
-    `test_boundary_parity`).
+    How each record reads, `movieId` as its item id included, is the model's (`test_arr_models`).
     """
 
     route = respx.get(f"{_BASE}/history/since").respond(json=[])
