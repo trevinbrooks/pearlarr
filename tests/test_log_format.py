@@ -108,7 +108,7 @@ class TestWhatNoRunReaches:
 
     A run installs the bridge before it sets the logger up and never takes it out, so the rich console handler
     stands down for every record and its threshold gates nothing. `cli.py` also decides `auto` before the setup
-    sees a format.
+    sees a format, and the flag and the config both refuse a level name the setup doesn't know.
     """
 
     def test_with_no_bridge_the_handler_prints_a_warning_behind_its_glyph(self) -> None:
@@ -163,3 +163,16 @@ class TestWhatNoRunReaches:
         monkeypatch.setattr(sys, "stdout", TtyStringIO())
 
         assert console_of(setup_logger("INFO", "auto")) is not None
+
+    def test_a_level_name_the_setup_doesnt_know_means_info_and_a_complaint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        stdout = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", stdout)
+
+        logger = setup_logger("VERBOSE", "rich")
+
+        assert (logger.level, strip_ansi(stdout.getvalue())) == (
+            logging.INFO,
+            "‼ Invalid log level 'VERBOSE' - defaulting to 'INFO'\n",
+        )
