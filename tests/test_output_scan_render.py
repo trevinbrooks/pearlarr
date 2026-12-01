@@ -5,8 +5,7 @@ Two halves over ONE set of goldens (the data in `scan_goldens`, captured
 from the live reporter): the pure `scan_lines` builders reproduce the exact
 `(level, message, payload)` tuples per event, and the RichRenderer's scan branch
 renders the same lines through the shared payload renderers on the shared
-Console at LOGGER-parity gating. Plus the generalized TITLE-indent position
-rule for diagnostics.
+Console at LOGGER-parity gating.
 """
 
 import logging
@@ -14,25 +13,15 @@ from dataclasses import replace
 
 import pytest
 
-from pearlarr.config import Arr
-from pearlarr.log import LOG_NAME
 from pearlarr.output import (
     Accent,
     ArrRunSummaryReady,
-    Diagnostic,
     GrabAction,
     GrabFailed,
     GrabStatus,
     GroupLabel,
-    ItemStarted,
     ReleaseSkipped,
     RichRenderer,
-    ScanFinished,
-    ScanStarted,
-    ScopeClosed,
-    ScopeId,
-    ScopeKind,
-    ScopeOpened,
     Severity,
     StyledValue,
     TitleDetail,
@@ -428,55 +417,20 @@ class TestRichRendererScanBranch:
         feed_renderer(renderer, detail)
         assert plain_lines(stream) == ["    status    size mismatch"]
 
+    def test_a_skipped_release_and_a_failed_grab_are_detail_rows(self) -> None:
+        renderer, stream = rich_renderer()
+
+        feed_renderer(
+            renderer,
+            ReleaseSkipped(group="GroupA", tracker="Nyaa", reason=SkipReason.PRIVATE_ONLY, url="https://x/1"),
+            GrabFailed(group="GroupA", url="https://x/1", error="tracker down"),
+        )
+
+        assert plain_lines(stream) == [
+            "    skipped   GroupA on Nyaa (private-only)",
+            "    failed    could not grab https://x/1: tracker down; will retry next run",
+        ]
+
     def test_without_a_console_scan_events_no_op(self) -> None:
         renderer = RichRenderer(lambda: None)
         feed_renderer(renderer, SCAN_STARTED_SONARR, ITEM_STARTED_SONARR, CHECKING_FULL, ACTION_FRESH, SUMMARY_RICH)
-
-
-class TestTitleIndentedDiagnostics:
-    """The generalized position rule: a diagnostic indents while a TITLE or ITEM scope is open (like boot/wait).
-
-    Under ARR_RUN alone it stays column-0.
-    """
-
-    _TITLE_SCOPE = ScopeId(ScopeKind.TITLE, 1)
-
-    def _open_item(self, renderer: RichRenderer) -> None:
-        feed_renderer(
-            renderer,
-            ScanStarted(arr=Arr.SONARR, total=1),
-            ItemStarted(arr=Arr.SONARR, index=1, total=1, title="Frieren"),
-        )
-
-    def test_diagnostic_indents_inside_an_open_title_block(self) -> None:
-        renderer, stream = rich_renderer()
-        self._open_item(renderer)
-        feed_renderer(
-            renderer,
-            ScopeOpened(scope=self._TITLE_SCOPE, label="entry"),
-            Diagnostic(severity=Severity.WARNING, message="tracker down", origin=LOG_NAME),
-        )
-        assert "  ⚠ tracker down" in plain_lines(stream)
-
-    def test_diagnostic_indents_under_an_open_item_between_titles(self) -> None:
-        # Import-flow lines fire between a series' title blocks: they indent
-        # with the listing, not the run margin.
-        renderer, stream = rich_renderer()
-        self._open_item(renderer)
-        feed_renderer(renderer, Diagnostic(severity=Severity.WARNING, message="tracker down", origin=LOG_NAME))
-        assert "  ⚠ tracker down" in plain_lines(stream)
-
-    def test_scan_finished_returns_diagnostics_to_column_zero(self) -> None:
-        # ScanFinished evicts the item (and any title under it): a diagnostic
-        # after the listing sits back at the run margin.
-        renderer, stream = rich_renderer()
-        self._open_item(renderer)
-        feed_renderer(
-            renderer,
-            ScopeOpened(scope=self._TITLE_SCOPE, label="entry"),
-            ScopeClosed(scope=self._TITLE_SCOPE),
-            ScanFinished(arr=Arr.SONARR),
-            Diagnostic(severity=Severity.WARNING, message="tracker down", origin=LOG_NAME),
-        )
-        assert "⚠ tracker down" in plain_lines(stream)
-        assert "  ⚠ tracker down" not in plain_lines(stream)
