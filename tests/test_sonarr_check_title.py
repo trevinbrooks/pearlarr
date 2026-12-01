@@ -178,7 +178,7 @@ class TestSonarrCheckTitleBeforeTheGrab:
     def test_sonarr_all_invalid_selection_routes_to_shared_stop(self) -> None:
         # The interactive pick rejected every token: the strategy must route to
         # report_invalid_selection (which persists nothing) and never reach the
-        # grab tail - the Sonarr twin of the Radarr guard in test_seadex_filter.
+        # grab tail - the Sonarr twin of the Radarr guard in test_radarr_check_title.
         run = FakeRunServices(
             prologue_entry=make_entry_record(),
             seadex_dict=seadex_groups("GroupA", "GroupB"),
