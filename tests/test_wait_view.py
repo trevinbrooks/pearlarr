@@ -24,7 +24,6 @@ from pearlarr.output import (
     Phase,
     RowFinished,
     ScopeClosed,
-    ScopeKind,
     ScopeOpened,
     TorrentView,
     WaitFinished,
@@ -34,7 +33,7 @@ from pearlarr.output import (
     WaitStarted,
 )
 from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome
-from pearlarr.wait_view import HubWaitView, make_wait_view, newly_finished
+from pearlarr.wait_view import HubWaitView, WaitView, make_wait_view
 
 from .builders import files_left_for_hand_import, make_logger
 from .fakes import CaptureHandler, install_recording_hub
@@ -119,6 +118,12 @@ def _first_snapshot(*torrents: _Torrent) -> WaitSnapshot:
     return WaitSnapshot(tuple(TorrentView(key=torrent.key, label=torrent.label) for torrent in torrents))
 
 
+def _view(kind: WaitKind) -> WaitView:
+    """The view a pass of `kind` makes on plain or json logs, polling every 30 s with a progress line every 300 s."""
+
+    return make_wait_view(make_logger(), poll_s=30, progress_line_interval=300, kind=kind)
+
+
 def _console(*, terminal: bool, width: int = 100) -> Console:
     return Console(file=io.StringIO(), force_terminal=terminal, legacy_windows=False, width=width)
 
@@ -172,6 +177,70 @@ class TestTheViewsSetup:
         assert started.progress_line_s == progress_line_s
 
 
+class TestWhatEachSnapshotSends:
+    """The first snapshot opens the wait, and each snapshot goes out as progress after the rows it first shows finished."""
+
+    def test_the_wait_opens_once_on_the_first_snapshot_counting_its_rows(self) -> None:
+        recording = install_recording_hub()
+        view = _view(WaitKind.BLOCKING)
+        first = _first_snapshot(FRIEREN, BOCCHI)
+        poll = WaitSnapshot((FRIEREN.downloading(), BOCCHI.downloading()), elapsed_s=0.8)
+
+        view.update(first)
+        view.update(poll)
+
+        (opened,) = recording.of_type(ScopeOpened)
+        assert recording.events == [
+            opened,
+            WaitStarted(total=2, progress_line_s=300.0, kind=WaitKind.BLOCKING, scope=opened.scope),
+            WaitProgress(snapshot=first, scope=opened.scope),
+            WaitProgress(snapshot=poll, scope=opened.scope),
+        ]
+
+    def test_each_row_is_reported_once_with_how_it_ended_when_a_snapshot_first_shows_it_finished(self) -> None:
+        recording = install_recording_hub()
+        view = _view(WaitKind.BLOCKING)
+        extras = files_left_for_hand_import("Bocchi the Rock! - NCOP.mkv", "Bocchi the Rock! - NCED.mkv")
+        # The poll reads each row in turn, so its snapshot comes a little after the rows it ended.
+        imported = FRIEREN.finished(Outcome.IMPORTED, waited_s=0.4, files=12)
+        unplaced = BOCCHI.finished(Outcome.NOTHING_PLACED, waited_s=0.9, left_for_hand_import=extras)
+        view.update(_first_snapshot(FRIEREN, BOCCHI, DANDADAN))
+
+        view.update(WaitSnapshot((imported, unplaced, DANDADAN.downloading()), elapsed_s=1.5))
+        # Dandadan still downloading keeps the pass polling.
+        view.update(WaitSnapshot((imported, unplaced, DANDADAN.downloading()), elapsed_s=31.2))
+
+        (opened,) = recording.of_type(ScopeOpened)
+        assert recording.of_type(RowFinished) == [
+            RowFinished(
+                label="Frieren · SubsPlease", outcome=Outcome.IMPORTED, files=12, waited_s=0.4, scope=opened.scope
+            ),
+            RowFinished(
+                label="Bocchi the Rock! · Okay-Subs",
+                outcome=Outcome.NOTHING_PLACED,
+                files=None,
+                waited_s=0.9,
+                left_for_hand_import=extras,
+                scope=opened.scope,
+            ),
+        ]
+
+    def test_a_snapshots_finished_rows_go_out_before_its_progress(self) -> None:
+        recording = install_recording_hub()
+        view = _view(WaitKind.BLOCKING)
+        view.update(_first_snapshot(FRIEREN))
+
+        view.update(WaitSnapshot((FRIEREN.finished(Outcome.IMPORTED),)))
+
+        assert [type(event) for event in recording.events] == [
+            ScopeOpened,
+            WaitStarted,
+            WaitProgress,
+            RowFinished,
+            WaitProgress,
+        ]
+
+
 # --- the narrator's event grammar ------------------------------------------------
 
 
@@ -181,92 +250,6 @@ class TestHubWaitViewNarration:
     @staticmethod
     def _view(*, progress_line_s: float = 300.0, kind: WaitKind = WaitKind.BLOCKING) -> HubWaitView:
         return HubWaitView(_quiet_logger(), progress_line_s=progress_line_s, wants_download_progress=True, kind=kind)
-
-    def test_first_update_opens_starts_and_progresses_exactly_once(self) -> None:
-        recording = install_recording_hub()
-        view = self._view()
-        first = WaitSnapshot((_downloading("h1", "A"), _downloading("h2", "B")), elapsed_s=5)
-
-        view.update(first)
-
-        assert [type(e) for e in recording.events] == [ScopeOpened, WaitStarted, WaitProgress]
-        (opened,) = recording.of_type(ScopeOpened)
-        assert opened.scope.kind is ScopeKind.WAIT
-        (started,) = recording.of_type(WaitStarted)
-        assert started == WaitStarted(total=2, progress_line_s=300.0, kind=WaitKind.BLOCKING, scope=opened.scope)
-        assert recording.of_type(WaitProgress) == [WaitProgress(snapshot=first, scope=opened.scope)]
-
-        # Later updates never re-open. The total stays the FIRST snapshot's.
-        view.update(WaitSnapshot((_downloading("h1", "A"), _downloading("h2", "B"), _downloading("h3", "C"))))
-        view.update(WaitSnapshot((_downloading("h1", "A"),)))
-        assert len(recording.of_type(ScopeOpened)) == 1
-        assert recording.of_type(WaitStarted) == [started]
-
-    @pytest.mark.parametrize("kind", WaitKind)
-    def test_the_narrators_kind_is_on_the_start_and_the_finish(self, kind: WaitKind) -> None:
-        recording = install_recording_hub()
-        view = self._view(kind=kind)
-
-        view.update(WaitSnapshot((_downloading("h1", "A"),), elapsed_s=5))
-        view.close()
-
-        (started,) = recording.of_type(WaitStarted)
-        (finished,) = recording.of_type(WaitFinished)
-        assert started.kind is kind
-        assert finished.kind is kind
-
-    def test_row_finish_dedup_and_exact_field_mapping(self) -> None:
-        recording = install_recording_hub()
-        view = self._view()
-        done = _finished_view("h1", "Bocchi the Rock!", Outcome.IMPORTED, files=12, elapsed=192.0)
-
-        view.update(WaitSnapshot((done, _downloading("h2", "B")), elapsed_s=200))
-        # h1 stays finished in the next snapshot: it must NOT finish twice.
-        view.update(WaitSnapshot((done, _finished_view("h2", "B", Outcome.DOWNLOAD_TIMED_OUT)), elapsed_s=500))
-
-        (opened,) = recording.of_type(ScopeOpened)
-        assert recording.of_type(RowFinished) == [
-            RowFinished(
-                label="Bocchi the Rock!",
-                outcome=Outcome.IMPORTED,
-                files=12,  # = import_total
-                waited_s=192.0,  # = phase_elapsed_s
-                scope=opened.scope,
-            ),
-            RowFinished(
-                label="B",
-                outcome=Outcome.DOWNLOAD_TIMED_OUT,
-                files=None,
-                waited_s=0.0,
-                scope=opened.scope,
-            ),
-        ]
-
-    def test_row_finish_carries_the_unmatched_files(self) -> None:
-        recording = install_recording_hub()
-        row = _finished_view(
-            "h1",
-            "A",
-            Outcome.NOTHING_PLACED,
-            elapsed=15.0,
-            left_for_hand_import=files_left_for_hand_import("a.mkv", "b.mkv"),
-        )
-
-        self._view().update(WaitSnapshot((row,), elapsed_s=15))
-
-        (row_finished,) = recording.of_type(RowFinished)
-        assert row_finished.left_for_hand_import.names == ("a.mkv", "b.mkv")
-        assert row_finished.outcome is Outcome.NOTHING_PLACED
-
-    def test_rows_finished_at_the_first_snapshot_finish_after_the_start(self) -> None:
-        # A documented divergence, pinned deliberately: the old views
-        # logged a first-snapshot finished row BEFORE their start line. The
-        # narrator opens (ScopeOpened + WaitStarted) first.
-        recording = install_recording_hub()
-
-        self._view().update(WaitSnapshot((_finished_view("h1", "A", Outcome.IMPORTED),), elapsed_s=10))
-
-        assert [type(e) for e in recording.events] == [ScopeOpened, WaitStarted, RowFinished, WaitProgress]
 
     def test_close_finishes_with_the_tally_then_closes_the_scope(self) -> None:
         recording = install_recording_hub()
@@ -410,21 +393,3 @@ def test_narrator_is_total_when_emission_raises(monkeypatch: pytest.MonkeyPatch)
     view.close()  # finish raises -> swallowed (the fallback scope close too)
 
     assert [record.levelno for record in capture.records] == [logging.DEBUG, logging.DEBUG]
-
-
-# --- pure model helpers --------------------------------------------------------
-
-
-def test_finished_rows_returns_only_the_unseen_ones() -> None:
-    # frozenset inputs also prove purity: newly_finished() can never mutate seen.
-    snap = WaitSnapshot(
-        (
-            _finished_view("h1", "A", Outcome.IMPORTED),
-            _downloading("h2", "B", 0.3),
-            _finished_view("h3", "C", Outcome.DOWNLOAD_ERRORED),
-        ),
-    )
-
-    assert [g.view.key for g in newly_finished(frozenset(), snap)] == ["h1", "h3"]  # snapshot order
-    assert [g.view.key for g in newly_finished(frozenset({"h1"}), snap)] == ["h3"]
-    assert newly_finished(frozenset({"h1", "h3"}), snap) == []
