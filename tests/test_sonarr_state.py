@@ -110,9 +110,16 @@ class TestManualImportInFlight:
         # Case-insensitive match on the hash.
         assert manual_import_in_flight(cmds, DownloadIdentifiers("abc", _paths("/d"), set()))
 
-    def test_completed_command_is_not_in_flight(self) -> None:
-        cmds = [_command(status="completed", files=[{"downloadId": "ABC"}])]
-        assert not manual_import_in_flight(cmds, DownloadIdentifiers("abc", _paths("/d"), set()))
+    @pytest.mark.parametrize(
+        ("status", "in_flight"),
+        [("queued", True), ("started", True), ("completed", False), ("failed", False), ("orphaned", False)],
+    )
+    def test_a_command_is_in_flight_until_it_ends(self, status: str, in_flight: bool) -> None:
+        """Sonarr still lists an import that finished, failed, or was cut short by a restart."""
+
+        cmds = [_command(status=status, files=[{"downloadId": "ABC"}])]
+        found = manual_import_in_flight(cmds, DownloadIdentifiers("abc", _paths("/d"), set()))
+        assert (found is not None) is in_flight
 
     def test_non_manual_import_command_ignored(self) -> None:
         cmds = [_command(name="ProcessMonitoredDownloads", files=[{"downloadId": "ABC"}])]
@@ -121,10 +128,6 @@ class TestManualImportInFlight:
     def test_unrelated_download_id_not_in_flight(self) -> None:
         cmds = [_command(files=[{"downloadId": "OTHER"}])]
         assert not manual_import_in_flight(cmds, DownloadIdentifiers("abc", _paths("/d"), set()))
-
-    def test_queued_status_counts_as_in_flight(self) -> None:
-        cmds = [_command(status="queued", files=[{"downloadId": "ABC"}])]
-        assert manual_import_in_flight(cmds, DownloadIdentifiers("abc", _paths("/d"), set()))
 
     def test_folder_import_matches_by_path_prefix(self) -> None:
         # No downloadId on the files -> fall back to the content_path prefix.
@@ -337,14 +340,18 @@ def _import_row(episode_id: int, path: str, date: str) -> dict[str, object]:
     }
 
 
-def _history(*rows: tuple[str, str] | dict[str, object], total_records: int = 0) -> HistoryPage:
-    """A history page from `(eventType, date)` pairs or raw rows, newest first (as the attempt reads)."""
+def _history(*rows: tuple[str, str] | dict[str, object], total_records: int | None = None) -> HistoryPage:
+    """A history page from `(eventType, date)` pairs or raw rows, newest first (as the attempt reads).
+
+    The page holds every row Sonarr has unless `total_records` counts more.
+    """
 
     records = [
         {**(row if isinstance(row, dict) else _event_row(*row)), "id": len(rows) - index}
         for index, row in enumerate(rows)
     ]
-    return HistoryPage.model_validate({"records": records, "totalRecords": total_records})
+    total = len(records) if total_records is None else total_records
+    return HistoryPage.model_validate({"records": records, "totalRecords": total})
 
 
 class TestClassifyDownloadHistory:
@@ -446,6 +453,11 @@ class TestClassifyDownloadHistory:
         bare = classify_download_history(_history(("downloadFolderImported", "d"), ("grabbed", "d")))
         assert (failed.history_closed, failed.import_rows) == (True, ())
         assert (bare.history_closed, bare.import_rows) == (True, ())
+
+    def test_a_whole_page_without_a_grab_carries_its_rows(self) -> None:
+        # No grab bounds the import, and the page holds every row Sonarr has: the import ends with the page.
+        verdict = classify_download_history(_history(_import_row(101, "/d/a.mkv", "d")))
+        assert verdict.import_rows == (HistoryImport("/d/a.mkv", 101, 7),)
 
     def test_a_cut_page_without_the_grab_carries_nothing(self) -> None:
         # The page holds fewer rows than the envelope counts and no grab bounds
