@@ -548,6 +548,17 @@ class TestWhereALineSaysItIs:
                 'run during="Fetching SeaDex entries"\n',
                 id="inside-a-boot-step",
             ),
+            pytest.param(
+                _IN_A_TITLE,
+                Diagnostic(
+                    severity=Severity.WARNING,
+                    message="Could not parse Frieren - 01.mkv via Sonarr (malformed response: episodes: list_type)",
+                    origin="Pearlarr",
+                ),
+                f"{_TS} WARNING [Pearlarr] Could not parse Frieren - 01.mkv via Sonarr (malformed response: episodes: "
+                'list_type) during="Frieren: Beyond Journey\'s End"\n',
+                id="inside-a-title",
+            ),
             # A scheduled process told to stop while it sleeps between runs.
             pytest.param(
                 (*_SONARR_SCAN_DONE, ArrRunFinished(arr=Arr.SONARR)),
