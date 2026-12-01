@@ -61,6 +61,7 @@ from .builders import (
     rg_group,
     title_claim,
 )
+from .fakes import numbered_scopes
 
 _TITLE_1 = ScopeId(ScopeKind.TITLE, 1)
 _TITLE_2 = ScopeId(ScopeKind.TITLE, 2)
@@ -97,33 +98,6 @@ def _checking_a_title(*, anilist_name: str | None = None) -> tuple[RunReporter, 
     return reporter, events
 
 
-def _numbered(events: list[Event]) -> list[Event]:
-    """`events` with title scopes numbered from 1 in the order they first appear, as `_TITLE_1` and `_TITLE_2`.
-
-    Scope serials are minted process-wide, so a test's first title is serial 1 only in a fresh process.
-    """
-
-    numbers: dict[ScopeId, ScopeId] = {}
-
-    def renumber(event: Event) -> Event:
-        match event:
-            case (
-                ScopeOpened(scope=ScopeId() as scope)
-                | ScopeClosed(scope=ScopeId() as scope)
-                | TitleHeader(scope=ScopeId() as scope)
-                | TitleDetail(scope=ScopeId() as scope)
-                | TitleRow(scope=ScopeId() as scope)
-                | ReleaseSkipped(scope=ScopeId() as scope)
-                | GrabFailed(scope=ScopeId() as scope)
-                | GrabAction(scope=ScopeId() as scope)
-            ):
-                return replace(event, scope=numbers.setdefault(scope, ScopeId(scope.kind, len(numbers) + 1)))
-            case _:
-                return event
-
-    return [renumber(event) for event in events]
-
-
 def _cached(update: CachedTitleUpdate) -> FakeCacheStore:
     """A store holding Sonarr's cached row for AniList title 1."""
 
@@ -158,7 +132,7 @@ class TestBoundaries:
 
         reporter.log_arr_item_start(Arr.SONARR, "Frieren: Beyond Journey's End", 2, 3)
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             ScopeClosed(_TITLE_1),
             ItemStarted(arr=Arr.SONARR, index=2, total=3, title="Frieren: Beyond Journey's End"),
         ]
@@ -168,14 +142,14 @@ class TestBoundaries:
 
         reporter.scan_finished(Arr.SONARR)
 
-        assert _numbered(events) == [ScopeClosed(_TITLE_1), ScanFinished(arr=Arr.SONARR)]
+        assert numbered_scopes(events) == [ScopeClosed(_TITLE_1), ScanFinished(arr=Arr.SONARR)]
 
     def test_the_cap_closes_the_open_title_first(self) -> None:
         reporter, events = _checking_a_title()
 
         reporter.log_max_torrents_added(5)
 
-        assert _numbered(events) == [ScopeClosed(_TITLE_1), CapReached(cap=5)]
+        assert numbered_scopes(events) == [ScopeClosed(_TITLE_1), CapReached(cap=5)]
 
 
 class TestTitleRows:
@@ -216,7 +190,7 @@ class TestTitleRows:
 
         reporter.log_no_sd_entry(state, 42)
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             ScopeClosed(_TITLE_1),
             TitleRow(TitleState.NO_ENTRY, "Frieren 2nd Season"),
             TitleDetail("anilist", StyledValue("42")),
@@ -307,7 +281,7 @@ class TestTitleBlocks:
 
         reporter.open_title_block(state, "Frieren", entry, coverage="S01 E01-E28")
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             ScopeOpened(_TITLE_1, label="Frieren"),
             TitleHeader(
                 TitleState.CHECKING,
@@ -332,7 +306,7 @@ class TestTitleBlocks:
 
         reporter.open_title_block(ArrRunState(arr=Arr.SONARR), "Frieren 2nd Season", make_entry_record(anilist_id=2))
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             ScopeClosed(_TITLE_1),
             ScopeOpened(_TITLE_2, label="Frieren 2nd Season"),
             TitleHeader(
@@ -347,7 +321,7 @@ class TestTitleBlocks:
 
         reporter.log_cached_title(state, 1)
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             ScopeOpened(_TITLE_1, label="Frieren"),
             TitleHeader(
                 TitleState.UNCHANGED,
@@ -377,7 +351,7 @@ class TestTitleBlocks:
         reporter.log_pending_import(PendingImportState.DOWNLOADED, pending, 8)
 
         label = f"Show & Other{SEP}SubGroup"
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             ScopeOpened(_TITLE_1, label=label),
             TitleHeader(TitleState.DOWNLOADED, label, coverage="S02 E01", url="https://releases.moe/2", scope=_TITLE_1),
             ScopeClosed(_TITLE_1),
@@ -425,7 +399,7 @@ class TestTitleFacts:
         reporter.post(skipped)
         reporter.post(failed)
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             TitleDetail("skipped", notice, severity=Severity.WARNING, scope=_TITLE_1),
             replace(skipped, scope=_TITLE_1),
             replace(failed, scope=_TITLE_1),
@@ -437,7 +411,7 @@ class TestTitleFacts:
 
         reporter.log_no_seadex_releases(state)
 
-        assert _numbered(events) == [
+        assert numbered_scopes(events) == [
             TitleDetail("status", StyledValue("no suitable releases on SeaDex", Accent.DIM), scope=_TITLE_1)
         ]
         assert state.stats == ArrRunStats(no_releases=1)
@@ -455,7 +429,7 @@ def _action_block(results: list[GrabResult], *, dry_run: bool = False, waiting_t
 
     reporter.log_seadex_action(listing, results, dry_run=dry_run, waiting_to_import=waiting_to_import)
 
-    (action,) = _numbered(events)
+    (action,) = numbered_scopes(events)
     assert isinstance(action, GrabAction)
     assert action.scope == _TITLE_1
     return action
