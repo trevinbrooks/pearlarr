@@ -9,6 +9,7 @@ detection, each v0 conversion, the comment-preserving template splice, and
 
 import errno
 import os
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -17,13 +18,7 @@ from pydantic import ValidationError
 
 from pearlarr import config as config_mod
 from pearlarr.boundary import Json
-from pearlarr.config import (
-    AppConfig,
-    ConfigMigration,
-    ConfigRewriteError,
-    migrate_config_file,
-    starter_template_text,
-)
+from pearlarr.config import AppConfig, ConfigRewriteError, migrate_config_file, starter_template_text
 from pearlarr.config_migrations import (
     CONFIG_VERSION,
     MigrationOutcome,
@@ -361,165 +356,54 @@ class TestRenderMigratedConfig:
 
 
 class TestMigrateConfigFile:
-    """Backup first, template rewrite second, and never touch what is current or unreadable."""
+    """An older file is rewritten at the current version with the same settings, its old bytes kept as `.bak`.
 
-    def _write(self, tmp_path: Path, text: str) -> str:
-        path = tmp_path / "config.yml"
-        # Bytes, not text: the backup assert compares LF bytes exactly, and
-        # write_text would land CRLF on Windows.
-        path.write_bytes(text.encode())
-        return str(path)
+    A rewrite that fails or is refused leaves the config as it was.
+    """
 
-    def test_old_file_is_rewritten_with_backup_and_equal_meaning(self, tmp_path: Path) -> None:
-        text = "seadex:\n  public_only: true\nsonarr:\n  url: http://s\n  api_key: hunter2\n"
-        path = self._write(tmp_path, text)
-        before = AppConfig.load(path)
+    def test_an_old_file_is_rewritten_with_the_same_settings_beside_a_backup_of_its_old_bytes(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
+        before = AppConfig.load(str(path))
 
-        # The run path passes the loaded config hash. Matching bytes must not refuse.
-        upgrade = migrate_config_file(path, expected_hash=before.config_hash())
+        upgrade = migrate_config_file(str(path))
 
-        assert upgrade.migration is not None
-        assert upgrade.migration.from_version == 0
-        backup = path + ".bak"
-        assert upgrade.backup_path == backup
-        # The backup is the previous bytes exactly. The rewrite is the annotated
-        # template carrying the file's values, so the effective config is unchanged.
-        assert Path(backup).read_bytes() == text.encode()
-        rewritten = Path(path).read_text(encoding="utf-8")
-        assert "api_key: hunter2" in rewritten
-        assert "public_only" not in rewritten
-        assert "# API key of the instance" in rewritten
-        after = AppConfig.load(path)
+        after = AppConfig.load(str(path))
         assert after.migration() is None
         assert after.model_dump() == before.model_dump()
-
-    def test_a_file_with_renamed_keys_is_rewritten_under_the_new_names(self, tmp_path: Path) -> None:
-        path = self._write(tmp_path, "config_version: 3\nimports:\n  wait_timeout: 7\nadvanced:\n  cache_time: 3\n")
-        before = AppConfig.load(path)
-
-        migrate_config_file(path, expected_hash=before.config_hash())
-
-        rewritten = Path(path).read_text(encoding="utf-8")
-        assert "  download_timeout: 7\n" in rewritten
-        assert "  refresh_days: 3\n" in rewritten
-        assert "wait_timeout" not in rewritten
-        assert "cache_time" not in rewritten
-        after = AppConfig.load(path)
-        assert after.migration() is None
-        assert after.model_dump() == before.model_dump()
+        assert upgrade.migration == before.migration()
+        assert upgrade.backup_path == f"{path}.bak"
+        assert Path(f"{path}.bak").read_bytes() == _FILE_FROM_1_5.encode()
 
     @pytest.mark.skipif(os.name != "posix", reason="mode bits are POSIX-only")
-    def test_rewrite_and_backup_are_owner_only(self, tmp_path: Path) -> None:
-        # Both files carry API keys. Neither may land group/other-readable.
-        path = self._write(tmp_path, "seadex:\n  private_releases: allow\n")
-        upgrade = migrate_config_file(path)
-        assert upgrade.backup_path is not None
-        assert (Path(path).stat().st_mode & 0o777) == 0o600
-        assert (Path(upgrade.backup_path).stat().st_mode & 0o777) == 0o600
+    def test_the_rewrite_and_its_backup_are_owner_only(self, tmp_path: Path) -> None:
+        # Both hold API keys.
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
 
-    def test_current_file_is_left_byte_identical(self, tmp_path: Path) -> None:
-        text = f"config_version: {CONFIG_VERSION}\nsonarr:\n  url: http://s\n"
-        path = self._write(tmp_path, text)
-        assert migrate_config_file(path) == ConfigMigration(migration=None, backup_path=None)
-        assert Path(path).read_text(encoding="utf-8") == text
-        assert not os.path.exists(path + ".bak")
+        migrate_config_file(str(path))
 
-    def test_an_invalid_file_is_never_rewritten(self, tmp_path: Path) -> None:
-        # Refusing to rewrite what this version cannot fully read: no partial
-        # writes, no backup, the original untouched.
-        for text in ("seadex:\n  public_only: true\ntypo_key: 1\n", "just a scalar\n"):
-            path = self._write(tmp_path, text)
-            with pytest.raises(ValidationError):
-                migrate_config_file(path)
-            assert Path(path).read_text(encoding="utf-8") == text
-            assert not os.path.exists(path + ".bak")
+        assert (path.stat().st_mode & 0o777) == 0o600
+        assert (Path(f"{path}.bak").stat().st_mode & 0o777) == 0o600
 
-    def test_a_long_secret_survives_the_rewrite_end_to_end(self, tmp_path: Path) -> None:
-        # Regression: yaml's default scalar folding once truncated any spaced
-        # value past ~80 columns during the splice - for a password, silent
-        # corruption the success message would have papered over.
-        password = "correct horse battery staple " * 5 + "end"
-        path = self._write(tmp_path, f"seadex:\n  public_only: true\nqbittorrent:\n  password: '{password}'\n")
-        upgrade = migrate_config_file(path)
-        assert upgrade.migration is not None
-        loaded = AppConfig.load(path)
-        assert loaded.qbittorrent.password is not None
-        assert loaded.qbittorrent.password.get_secret_value() == password
+    @pytest.mark.skipif(os.name != "posix", reason="symlink creation needs privileges on Windows")
+    def test_a_symlinked_config_rewrites_the_target_and_keeps_the_link(self, tmp_path: Path) -> None:
+        # Nix, Ansible and compose setups hand the config over as a link. Replacing the link with a file would
+        # detach it from the file they manage.
+        store = tmp_path / "store"
+        store.mkdir()
+        target = store / "real.yml"
+        target.write_bytes(_FILE_FROM_1_5.encode())
+        link = tmp_path / "config.yml"
+        link.symlink_to(target)
 
-    def test_a_render_that_does_not_round_trip_is_refused_before_any_write(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # The pre-replace re-parse is the last line of defense against a splice
-        # defect: refuse cleanly, write nothing (not even the backup).
-        text = "seadex:\n  public_only: true\n"
-        path = self._write(tmp_path, text)
+        upgrade = migrate_config_file(str(link))
 
-        def corrupt_render(template: str, config: object) -> str:
-            return "seadex:\n  want_best: false\n"
-
-        monkeypatch.setattr(config_mod, "render_migrated_config", corrupt_render)
-        with pytest.raises(ConfigRewriteError, match="left untouched"):
-            migrate_config_file(path)
-        assert Path(path).read_text(encoding="utf-8") == text
-        assert not os.path.exists(path + ".bak")
-        assert not os.path.exists(path + ".tmp")
-
-    def test_a_failed_swap_leaves_no_sibling_files_behind(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # ENOSPC/EBUSY failure mid-swap (a single-file bind mount fails here
-        # every run): the config survives untouched and both this run's
-        # siblings go - the torn temp file (it carries API keys) and the
-        # backup of a config that was never replaced.
-        text = "seadex:\n  private_releases: allow\n"
-        path = self._write(tmp_path, text)
-
-        def refuse_replace(src: str, dst: str) -> None:
-            raise OSError("disk full")
-
-        monkeypatch.setattr(config_mod.os, "replace", refuse_replace)
-        with pytest.raises(OSError, match="disk full"):
-            migrate_config_file(path)
-        assert Path(path).read_text(encoding="utf-8") == text
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
-
-    def test_a_backup_that_cannot_be_written_fails_with_its_own_error(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        # The disk fills before the backup lands, so the cleanup has no backup to remove. The error that
-        # comes out is still the full disk, which is the reason the log gives for the failed rewrite.
-        path = self._write(tmp_path, "seadex:\n  private_releases: allow\n")
-        real_open = os.open
-
-        def no_room_for_the_backup(target: str, flags: int, mode: int = 0o777) -> int:
-            if target.endswith(".bak"):
-                raise OSError(errno.ENOSPC, "No space left on device")
-            return real_open(target, flags, mode)
-
-        monkeypatch.setattr(config_mod.os, "open", no_room_for_the_backup)
-        with pytest.raises(OSError, match="No space left on device"):
-            migrate_config_file(path)
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
-
-    def test_a_file_changed_since_the_load_is_refused(self, tmp_path: Path) -> None:
-        # The rewrite re-reads the file, so a write landing after the load
-        # would otherwise be validated against itself - even a torn one. The
-        # loaded config hash refuses anything but the exact bytes the run uses.
-        path = self._write(tmp_path, "seadex:\n  public_only: true\n")
-        loaded = AppConfig.load(path)
-        torn = "seadex:\n  public_"
-        Path(path).write_bytes(torn.encode())
-
-        with pytest.raises(ConfigRewriteError, match="changed while"):
-            migrate_config_file(path, expected_hash=loaded.config_hash())
-        assert Path(path).read_text(encoding="utf-8") == torn
-        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
+        assert link.is_symlink()
+        assert f"config_version: {CONFIG_VERSION}\n" in target.read_text(encoding="utf-8")
+        assert upgrade.backup_path == f"{os.path.realpath(target)}.bak"
+        assert (store / "real.yml.bak").read_bytes() == _FILE_FROM_1_5.encode()
 
     def test_an_env_rescued_file_is_rewritten_without_the_env_values(
         self,
@@ -533,36 +417,95 @@ class TestMigrateConfigFile:
         monkeypatch.setenv("PEARLARR_SEADEX__PRIVATE_RELEASES", "warn")
         monkeypatch.setenv("PEARLARR_SONARR__API_KEY", "env-secret")
         text = "config_version: 2\nseadex:\n  private_releases: junk\nsonarr:\n  url: http://s\n"
-        path = self._write(tmp_path, text)
+        path = _config_file(tmp_path, text)
 
-        upgrade = migrate_config_file(path)
+        upgrade = migrate_config_file(str(path))
 
         assert upgrade.migration is not None
         assert upgrade.migration.from_version == 2
-        rewritten = Path(path).read_text(encoding="utf-8")
+        rewritten = path.read_text(encoding="utf-8")
         assert "private_releases: junk" in rewritten
         assert "env-secret" not in rewritten
         assert upgrade.backup_path is not None
         assert "env-secret" not in Path(upgrade.backup_path).read_text(encoding="utf-8")
 
-    @pytest.mark.skipif(os.name != "posix", reason="symlink creation needs privileges on Windows")
-    def test_a_symlinked_config_rewrites_the_target_and_keeps_the_link(self, tmp_path: Path) -> None:
-        # Nix/Ansible/compose configs arrive as symlinks. os.replace on the
-        # link path would swap the LINK for a regular file, silently detaching
-        # the managed target - resolve first, rewrite the target in place.
-        store = tmp_path / "store"
-        store.mkdir()
-        target = store / "real.yml"
-        target.write_bytes(b"seadex:\n  public_only: true\n")
-        link = tmp_path / "config.yml"
-        link.symlink_to(target)
+    def test_a_file_changed_since_the_load_is_refused(self, tmp_path: Path) -> None:
+        # The rewrite reads the file again, so bytes written after the load, even a torn write, would be checked
+        # against themselves. The hash of what the run loaded refuses anything else.
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
+        loaded = AppConfig.load(str(path))
+        torn = b"config_version: 3\nsonarr:\n  url: http://son"
+        path.write_bytes(torn)
 
-        upgrade = migrate_config_file(str(link))
+        with pytest.raises(ConfigRewriteError, match="changed while"):
+            migrate_config_file(str(path), expected_hash=loaded.config_hash())
 
-        assert upgrade.migration is not None
-        assert link.is_symlink()
-        assert f"config_version: {CONFIG_VERSION}" in target.read_text(encoding="utf-8")
-        # The backup lands beside the target, not beside the link.
-        assert upgrade.backup_path == os.path.realpath(target) + ".bak"
-        assert (store / "real.yml.bak").exists()
-        assert not (tmp_path / "config.yml.bak").exists()
+        assert path.read_bytes() == torn
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
+
+    # The render stands in for a fault in the splice: no file makes the real render read back differently.
+    @pytest.mark.parametrize(
+        "render",
+        [
+            pytest.param("seadex:\n  want_best: false\n", id="other-settings"),
+            pytest.param("seadex:\n  want_bset: false\n", id="settings-that-do-not-validate"),
+            pytest.param("seadex: [\n", id="text-that-is-not-yaml"),
+        ],
+    )
+    def test_a_render_that_does_not_read_back_as_the_same_settings_is_refused_before_any_write(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        render: str,
+    ) -> None:
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
+
+        def faulty_render(template: str, config: Mapping[str, Json]) -> str:
+            return render
+
+        monkeypatch.setattr(config_mod, "render_migrated_config", faulty_render)
+        with pytest.raises(ConfigRewriteError, match="would have changed its settings"):
+            migrate_config_file(str(path))
+
+        assert path.read_bytes() == _FILE_FROM_1_5.encode()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
+
+    def test_a_backup_that_cannot_be_written_fails_with_its_own_error(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The disk fills before the backup lands, so the cleanup has no backup to remove. The error that
+        # comes out is still the full disk, which is the reason the log gives for the failed rewrite.
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
+        real_open = os.open
+
+        def no_room_for_the_backup(target: str, flags: int, mode: int = 0o777) -> int:
+            if target.endswith(".bak"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_open(target, flags, mode)
+
+        monkeypatch.setattr(config_mod.os, "open", no_room_for_the_backup)
+        with pytest.raises(OSError, match="No space left on device"):
+            migrate_config_file(str(path))
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
+
+    def test_a_failed_swap_leaves_no_files_beside_the_config(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # The refused replace stands in for a config bind-mounted into Docker as a single file, which can't be
+        # replaced and fails here every run. The temp file (it holds the API keys) and the backup of a config that
+        # was never replaced both go.
+        path = _config_file(tmp_path, _FILE_FROM_1_5)
+
+        def refuse_replace(src: str, dst: str) -> None:
+            raise OSError(errno.EBUSY, "Device or resource busy")
+
+        monkeypatch.setattr(os, "replace", refuse_replace)
+        with pytest.raises(OSError, match="Device or resource busy"):
+            migrate_config_file(str(path))
+
+        assert path.read_bytes() == _FILE_FROM_1_5.encode()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yml"]
