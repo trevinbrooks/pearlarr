@@ -297,9 +297,9 @@ def migrate_mapping(config: dict[str, Json]) -> MigrationOutcome | None:
 
 # The template's two key shapes: a top-level key (group header or scalar) and a
 # group field at the generator's fixed two-space indent. Comment and blank lines
-# match neither and pass through untouched. A pin test asserts every template
-# line is one of those four shapes, so a generator format change fails CI
-# instead of silently un-matching the splice.
+# match neither and pass through untouched. A test renders a value onto every
+# key of the template, so a generator format change fails CI instead of
+# silently un-matching the splice.
 _TOP_KEY = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*):")
 _FIELD_KEY = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_]*):")
 
