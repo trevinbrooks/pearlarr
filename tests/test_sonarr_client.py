@@ -23,6 +23,7 @@ from pearlarr.arr_models import (
     CommandResource,
     DownloadClientConfig,
     Language,
+    ManualImportCandidate,
     ManualImportFile,
     MatchedEpisode,
     ParsedFileInfo,
@@ -436,6 +437,17 @@ def test_manual_import_candidates_decodes_and_uppercases_downloadid() -> None:
     # The fetch must use the long ManualImport timeout (slow remote mounts).
     timeout = cast("dict[str, float | None]", route.calls.last.request.extensions["timeout"])
     assert timeout == {"connect": 120, "read": 120, "write": 120, "pool": 120}
+
+
+@respx.mock
+def test_manual_import_candidates_skip_one_whose_path_isnt_text() -> None:
+    """A candidate that can't be read is left out alone, and the ones listed beside it are kept."""
+
+    respx.get(f"{_BASE}/manualimport").respond(json=[{"path": 42}, {"path": "/d/kept.mkv"}])
+
+    candidates = _make_client().manual_import_candidates_by_download_id(pending=pending_import())
+
+    assert candidates == [ManualImportCandidate(path="/d/kept.mkv")]
 
 
 @respx.mock
@@ -855,8 +867,7 @@ def test_list_commands_decodes_an_unzoned_started_as_none(value: int | str) -> N
 def test_history_since_asks_for_the_records_alone() -> None:
     """Sonarr's history read asks for every event since the date, with the series and episode flags off.
 
-    How each record reads, `seriesId` as its item id included, is the model's (`test_arr_models`,
-    `test_boundary_parity`).
+    How each record reads, `seriesId` as its item id included, is the model's (`test_arr_models`).
     """
 
     route = respx.get(f"{_BASE}/history/since").respond(json=[])
