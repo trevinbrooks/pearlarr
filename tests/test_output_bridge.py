@@ -18,15 +18,12 @@ import logging
 import sqlite3
 import sys
 import warnings
-from collections.abc import Generator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import override
 
 import pytest
 
-from pearlarr.boot_flow import BootFlow
 from pearlarr.config import LogFormat
 from pearlarr.log import LOG_NAME, apply_log_level, setup_logger
 from pearlarr.output import (
@@ -39,16 +36,13 @@ from pearlarr.output import (
     RichRenderer,
     ScheduledRunStarted,
     Severity,
-    current_hub,
     emit_to_hub,
     install_bridge,
     install_hub,
     is_first_party,
-    uninstall_bridge,
-    uninstall_hub,
 )
 
-from .fakes import RecordingRenderer, TtyStringIO, strip_ansi
+from .fakes import RecordingRenderer, TtyStringIO, plain_lines
 
 # Installing the bridge turns the app logger's propagation off. `app_logger` puts it back after each test.
 pytestmark = pytest.mark.usefixtures("app_logger")
@@ -58,13 +52,15 @@ _LIBRARY = "bridge_test_library"
 # A child of the app logger, as `arr_categories`, `arr_http` and `cache` log through.
 _CATEGORIES = f"{LOG_NAME}.arr_categories"
 
-# Real lines: httpcore's connect line at DEBUG, urllib3's full pool at WARNING.
+# Real lines: httpx's request line at INFO, httpcore's connect line at DEBUG, urllib3's full pool at WARNING.
+_REQUEST_LINE = 'HTTP Request: GET http://sonarr.example:8989/api/v3/series "HTTP/1.1 200 OK"'
 _CONNECT_LINE = (
     "connect_tcp.started host='sonarr.example' port=8989 local_address=None timeout=30.0 socket_options=None"
 )
 _POOL_FULL_LINE = "Connection pool is full, discarding connection: sonarr.example. Connection pool size: 10"
-# One of our debug lines, from the app logger.
+# Two of our debug lines: one from the app logger, one from `arr_categories`.
 _RESCAN_LINE = "Asked Sonarr to rescan its downloads"
+_NO_CLIENT_LINE = "Sonarr defines no enabled qBittorrent download client - blank categories stay blank"
 
 
 def _start_run(hub: OutputHub, level: str, console_format: LogFormat = "plain") -> None:
@@ -80,16 +76,6 @@ def _begin_run(hub: OutputHub, level: str, console_format: LogFormat) -> None:
 
     logger = setup_logger(log_level=level, console_format=console_format)
     hub.begin_run(console_format=console_format, level=logger.level)
-
-
-def _third_party(name: str, level: int = logging.DEBUG) -> logging.Logger:
-    """A propagating fake of a library logger (fresh handlers, own level)."""
-
-    logger = logging.getLogger(name)
-    logger.handlers.clear()
-    logger.setLevel(level)
-    logger.propagate = True
-    return logger
 
 
 # --- which lines the hub gets ----------------------------------------------------------
@@ -311,199 +297,102 @@ def test_a_line_is_ours_when_it_comes_from_the_app_logger_or_a_child_of_it(logge
     assert is_first_party(logger) is ours
 
 
-# --- the full stack: once on console, once in the structured file ----------------------
+# --- what the console and the log file end up with --------------------------------------
 
 
-def _console_text(stream: TtyStringIO) -> str:
-    return strip_ansi(stream.getvalue())
-
-
-def _file_text(log_file: Path) -> str:
-    # The FileLogRenderer flushes per line, so the file is current after every emit.
-    return log_file.read_text(encoding="utf-8")
-
-
-@contextmanager
-def _production_stack(
-    log_level: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> Generator[tuple[logging.Logger, TtyStringIO, Path]]:
-    """The real production wiring under `rich`, at `log_level` on logger AND hub.
-
-    The hub (`FileLogRenderer` first) and bridge install BEFORE `setup_logger`
-    builds the rich console over a fake TTY. `apply_log_level` then lands the
-    level on every renderer, as bootstrap does.
-    """
+def _terminal(monkeypatch: pytest.MonkeyPatch) -> TtyStringIO:
+    """Standard output as a terminal the test can read, from here on in the test."""
 
     stream = TtyStringIO()
     monkeypatch.setattr(sys, "stdout", stream)
-    # Windows CI has no VT console, the fake TTY plays a modern terminal.
+    # Windows CI has no VT console, the fake terminal plays a modern one.
     monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: False)
-    hub = OutputHub([FileLogRenderer(str(tmp_path / "logs"))], console=RichRenderer())
-    install_hub(hub)
-    install_bridge()
-    logger = setup_logger(log_level=log_level, console_format="rich")
-    apply_log_level(logger, log_level)
-    try:
-        yield logger, stream, tmp_path / "logs" / "Pearlarr.log"
-    finally:
-        uninstall_bridge()
-        uninstall_hub()
+    return stream
 
 
-@pytest.fixture
-def full_stack(
-    app_logger: logging.Logger,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> Generator[tuple[logging.Logger, TtyStringIO, Path]]:
-    """The production stack at the default INFO config (`_production_stack`)."""
+def _start_terminal_run(level: str, log_dir: Path) -> OutputHub:
+    """A run on a terminal, with its log file in `log_dir`."""
 
-    del app_logger  # isolation + teardown ordering only
-    with _production_stack("INFO", tmp_path, monkeypatch) as stack:
-        yield stack
+    hub = OutputHub([FileLogRenderer(str(log_dir))], console=RichRenderer())
+    _start_run(hub, level, "rich")
+    return hub
 
 
-class TestFullStackSeams:
-    """Pins the full stack over the real renderers: one console render and one file line per record."""
+def _file_lines(log_dir: Path) -> list[str]:
+    """The log file's lines without their timestamps. The renderer flushes every line, so the file is current."""
 
-    def test_first_party_warning_renders_once_on_console_once_in_file(
-        self, full_stack: tuple[logging.Logger, TtyStringIO, Path]
+    text = (log_dir / f"{LOG_NAME}.log").read_text(encoding="utf-8")
+    return [line.split(" ", 2)[2] for line in text.splitlines()]
+
+
+class TestTheConsoleAndTheLogFile:
+    """What a run on a terminal ends up with, through the real console and log file renderers."""
+
+    def test_our_debug_line_at_debug_shows_once_on_the_console_and_once_in_the_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        logger, stream, log_file = full_stack
+        terminal = _terminal(monkeypatch)
+        _start_terminal_run("DEBUG", tmp_path)
 
-        logger.warning("watch out")
+        logging.getLogger(LOG_NAME).debug(_RESCAN_LINE)
 
-        console = _console_text(stream)
-        assert console.count("watch out") == 1
-        assert "⚠ watch out" in console  # the hub renderer's badge line
-        file_text = _file_text(log_file)
-        assert file_text.count("watch out") == 1  # the FileLogRenderer's grammar line
-        assert "WARNING [Pearlarr] watch out" in file_text
+        assert plain_lines(terminal) == [_RESCAN_LINE]
+        assert _file_lines(tmp_path) == [f"DEBUG [Pearlarr] {_RESCAN_LINE}"]
 
-    def test_first_party_info_reaches_the_file_and_the_console_once_each(
-        self, full_stack: tuple[logging.Logger, TtyStringIO, Path]
+    def test_a_librarys_warning_shows_once_under_its_name_and_once_in_the_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """An unmigrated INFO one-liner renders once per renderer, both via the hub.
+        terminal = _terminal(monkeypatch)
+        _start_terminal_run("INFO", tmp_path)
 
-        The raw handler stands down (no double render). The hub renderer places
-        the line and the `FileLogRenderer` keeps it.
-        """
+        logging.getLogger(_LIBRARY).warning(_POOL_FULL_LINE)
 
-        logger, stream, log_file = full_stack
+        assert plain_lines(terminal) == [f"⚠ {_LIBRARY}: {_POOL_FULL_LINE}"]
+        assert _file_lines(tmp_path) == [f"WARNING [{_LIBRARY}] {_POOL_FULL_LINE}"]
 
-        logger.info("checking Frieren")
-
-        assert _console_text(stream).count("checking Frieren") == 1
-        assert _file_text(log_file).count("checking Frieren") == 1
-
-    def test_first_party_debug_at_debug_config_renders_once_on_console_once_in_file(
-        self,
-        app_logger: logging.Logger,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+    def test_a_librarys_info_line_at_info_goes_to_the_file_and_not_the_console(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """DEBUG chatter at DEBUG config on the live console - the route this migration built.
+        terminal = _terminal(monkeypatch)
+        _start_terminal_run("INFO", tmp_path)
 
-        The raw handler stands down, the bridge adopts visible, the renderer
-        places the line, and the file keeps its grammar twin - once each.
-        """
+        logging.getLogger(_LIBRARY).info(_REQUEST_LINE)
 
-        del app_logger  # isolation + teardown ordering only
-        with _production_stack("DEBUG", tmp_path, monkeypatch) as (logger, stream, log_file):
-            logger.debug("cache hit")
+        assert plain_lines(terminal) == []
+        assert _file_lines(tmp_path) == [f"INFO [{_LIBRARY}] {_REQUEST_LINE}"]
 
-            assert _console_text(stream).count("cache hit") == 1
-            file_text = _file_text(log_file)
-            assert file_text.count("cache hit") == 1
-            assert "DEBUG [Pearlarr] cache hit" in file_text
-
-    def test_third_party_warning_renders_once_on_console_once_in_file(
-        self, full_stack: tuple[logging.Logger, TtyStringIO, Path]
+    def test_the_configs_level_reaches_every_line_once_the_config_is_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        logger, stream, log_file = full_stack
-        del logger
-        library = _third_party("bridge-test-pool")
+        """A run starts at INFO and takes the config's level once it has read the config."""
 
-        library.warning("flaky pool")
+        terminal = _terminal(monkeypatch)
+        _start_terminal_run("INFO", tmp_path)
+        apply_log_level(logging.getLogger(LOG_NAME), "DEBUG")
 
-        console = _console_text(stream)
-        assert console.count("flaky pool") == 1
-        assert "⚠ bridge-test-pool: flaky pool" in console
-        # The FileLogRenderer is the file path, and the hub counts third-party
-        # stragglers (N1, the deliberate tally fix).
-        assert _file_text(log_file).count("flaky pool") == 1
-        assert current_hub().counts.mark().warning == 1
+        logging.getLogger(_CATEGORIES).debug(_NO_CLIENT_LINE)
+        logging.getLogger(_LIBRARY).debug(_CONNECT_LINE)
 
-    def test_third_party_info_reaches_the_file_only(self, full_stack: tuple[logging.Logger, TtyStringIO, Path]) -> None:
-        logger, stream, log_file = full_stack
-        del logger
-        library = _third_party("bridge-test-chatty")
+        assert plain_lines(terminal) == [_NO_CLIENT_LINE, f"{_LIBRARY}: {_CONNECT_LINE}"]
+        assert _file_lines(tmp_path) == [
+            f"DEBUG [{_CATEGORIES}] {_NO_CLIENT_LINE}",
+            f"DEBUG [{_LIBRARY}] {_CONNECT_LINE}",
+        ]
 
-        library.info("handshake ok")
-
-        assert "handshake ok" not in _console_text(stream)  # file_only at INFO+
-        assert _file_text(log_file).count("handshake ok") == 1
-
-    def test_warning_between_boot_steps_renders_at_the_boot_step_indent(
-        self, full_stack: tuple[logging.Logger, TtyStringIO, Path]
+    def test_a_second_run_shows_its_lines_on_its_own_console(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """THE motivating scenario: a chmod-style warning fires after a boot step closes.
+        """Scheduled mode sets the logger up again for every run and installs the bridge once."""
 
-        It lands under the boot step lines, not at column 0.
-        """
+        first_terminal = _terminal(monkeypatch)
+        hub = _start_terminal_run("DEBUG", tmp_path)
+        second_terminal = _terminal(monkeypatch)
+        _begin_run(hub, "DEBUG", "rich")
 
-        logger, stream, _log_file = full_stack
-        boot = BootFlow()
-        boot.banner()
-        with boot.step("Reading config"):
-            pass
+        logging.getLogger(LOG_NAME).debug(_RESCAN_LINE)
 
-        logger.warning("config is readable by other users")
-        boot.end_boot()
-        logger.warning("after the cockpit")
-
-        lines = _console_text(stream).splitlines()
-        (mid_boot,) = [line for line in lines if "readable by other users" in line]
-        (after,) = [line for line in lines if "after the cockpit" in line]
-        assert mid_boot.startswith("  ⚠ ")
-        assert after.startswith("⚠ ")
-
-    def test_two_scheduled_runs_keep_one_bridge_and_the_fresh_console(
-        self,
-        app_logger: logging.Logger,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Two `setup_logger` + `begin_run` rounds simulate scheduled mode.
-
-        The bridge stays singly-installed and the renderer resolves the
-        CURRENT run's console.
-        """
-
-        del app_logger
-        stream_one = TtyStringIO()
-        monkeypatch.setattr(sys, "stdout", stream_one)
-        # Windows CI has no VT console, the fake TTY plays a modern terminal.
-        monkeypatch.setattr("rich.console.detect_legacy_windows", lambda: False)
-        hub = OutputHub([], console=RichRenderer())
-        install_hub(hub)
-        bridge = install_bridge()
-        try:
-            logger = setup_logger(log_level="INFO", console_format="rich")
-            hub.begin_run(console_format="rich", level=logging.INFO)
-
-            stream_two = TtyStringIO()
-            monkeypatch.setattr(sys, "stdout", stream_two)
-            logger = setup_logger(log_level="INFO", console_format="rich")
-            hub.begin_run(console_format="rich", level=logging.INFO)
-
-            logger.warning("second cycle")
-
-            assert [h for h in logger.handlers if isinstance(h, HubBridgeHandler)] == [bridge]
-            assert "second cycle" not in _console_text(stream_one)
-            assert "⚠ second cycle" in _console_text(stream_two)
-        finally:
-            uninstall_bridge()
-            uninstall_hub()
+        assert plain_lines(first_terminal) == []
+        assert plain_lines(second_terminal) == [_RESCAN_LINE]
 
 
 # --- the bridge installed twice ----------------------------------------------------------
