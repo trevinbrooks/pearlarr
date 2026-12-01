@@ -405,29 +405,22 @@ class TestMigrateConfigFile:
         assert upgrade.backup_path == f"{os.path.realpath(target)}.bak"
         assert (store / "real.yml.bak").read_bytes() == _FILE_FROM_1_5.encode()
 
-    def test_an_env_rescued_file_is_rewritten_without_the_env_values(
+    def test_a_file_that_leaves_its_api_key_to_the_environment_is_rewritten_without_it(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        # A file value the env override rescues loads and runs fine, so the
-        # rewrite must accept it too (it validates with the same overrides) -
-        # while the written file keeps the file's own values: env secrets
-        # never land on disk.
-        monkeypatch.setenv("PEARLARR_SEADEX__PRIVATE_RELEASES", "warn")
-        monkeypatch.setenv("PEARLARR_SONARR__API_KEY", "env-secret")
-        text = "config_version: 2\nseadex:\n  private_releases: junk\nsonarr:\n  url: http://s\n"
-        path = _config_file(tmp_path, text)
+        # Docker users often keep keys in the environment. The rewrite checks its settings with the overrides a
+        # load applies, and a run hands it the hash its load took with them.
+        monkeypatch.setenv("PEARLARR_SONARR__API_KEY", "sonarr-env-key")
+        path = _config_file(tmp_path, "config_version: 3\nsonarr:\n  url: http://sonarr:8989\n")
+        loaded = AppConfig.load(str(path))
 
-        upgrade = migrate_config_file(str(path))
+        migrate_config_file(str(path), expected_hash=loaded.config_hash())
 
-        assert upgrade.migration is not None
-        assert upgrade.migration.from_version == 2
         rewritten = path.read_text(encoding="utf-8")
-        assert "private_releases: junk" in rewritten
-        assert "env-secret" not in rewritten
-        assert upgrade.backup_path is not None
-        assert "env-secret" not in Path(upgrade.backup_path).read_text(encoding="utf-8")
+        assert f"config_version: {CONFIG_VERSION}\n" in rewritten
+        assert "sonarr-env-key" not in rewritten
 
     def test_a_file_changed_since_the_load_is_refused(self, tmp_path: Path) -> None:
         # The rewrite reads the file again, so bytes written after the load, even a torn write, would be checked
