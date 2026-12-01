@@ -31,7 +31,7 @@ from pearlarr.wait_types import NO_HAND_IMPORT_FILES, LeftForHandImport, Outcome
 from pearlarr.wait_view import WaitView, make_wait_view
 
 from .builders import files_left_for_hand_import, make_logger
-from .fakes import install_recording_hub
+from .fakes import CaptureHandler, install_recording_hub
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,7 +320,9 @@ def test_a_ctrl_c_during_the_tally_still_closes_the_wait(monkeypatch: pytest.Mon
     assert recording.events[-1] == ScopeClosed(scope=opened.scope)
 
 
-def test_a_failure_inside_the_view_never_reaches_the_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_failure_inside_the_view_never_reaches_the_pass_and_is_left_in_the_debug_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # A bug in the view must not stop the wait loop or the cache save after it. The hub never raises, so a stand-in
     # for it that fails on everything after the wait opens plays the bug: the progress, the tally, and the close.
     def fails_once_the_wait_is_open(event: Event) -> None:
@@ -328,7 +330,16 @@ def test_a_failure_inside_the_view_never_reaches_the_pass(monkeypatch: pytest.Mo
             raise RuntimeError("a bug in the view")
 
     monkeypatch.setattr("pearlarr.wait_view.emit_to_hub", fails_once_the_wait_is_open)
-    view = _view(WaitKind.BLOCKING)
+    logger = make_logger("wait-view-failure")
+    logger.setLevel(logging.DEBUG)
+    debug_log = CaptureHandler()
+    logger.addHandler(debug_log)
+    view = make_wait_view(logger, poll_s=30, kind=WaitKind.BLOCKING)
 
     view.update(_first_snapshot(FRIEREN))
     view.close()
+
+    assert [record.getMessage() for record in debug_log.records] == [
+        "wait view update failed",
+        "wait view close failed",
+    ]
