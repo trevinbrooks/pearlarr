@@ -1,10 +1,11 @@
 # pyright: strict
-"""The config schema-migration chain, the template splice, and the file rewrite.
+"""Tests for bringing an older config file forward: each step's notes, the render into the template, the rewrite.
 
-`tests/test_config.py::TestSchemaMigration` pins the load-path integration
-(in-memory migration + reporting). This module pins the pieces: version
-detection, each v0 conversion, the comment-preserving template splice, and
-`migrate_config_file`'s backup + atomic-rewrite contract.
+They cover `pearlarr/config_migrations.py` and `migrate_config_file` in `pearlarr/config.py`. A file a release wrote
+says no version (from before 1.0.0), 1 (1.0), 2 (1.1), 3 (1.2 to 1.5) or 7 (1.6 on). Versions 4 to 6 never shipped,
+so steps 4 to 7 are tested from a version 3 file. What a load reports for an older file is in
+`tests/test_config.py::TestOlderFiles`, `pearlarr config migrate` is in `tests/test_cli_config.py`, and the rewrite
+at a run's start is in `tests/test_cli_config_load.py`.
 """
 
 import errno
@@ -115,7 +116,7 @@ def _config_file(tmp_path: Path, text: str) -> Path:
 
 
 class TestDeclaredVersion:
-    """Only an absent key means pre-versioning. Anything not a non-negative int is left to validation."""
+    """Only an absent key means a file from before versioning. Anything not a non-negative int is left to validation."""
 
     def test_version_shapes(self) -> None:
         assert declared_version({}) == 0
