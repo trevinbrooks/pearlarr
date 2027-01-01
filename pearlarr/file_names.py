@@ -138,6 +138,11 @@ _EXTRA_BEHIND = re.compile(r"[\s._-]+(?:ova|ona|oad)(?![a-z0-9])", re.IGNORECASE
 _NAME_NUMBER_LEAD = re.compile(r"(?:[\s._-]+(?:episode|ep\.?))?[\s._-]*$", re.IGNORECASE)
 # A number right behind a label, no dash between ("Season 01"): the label's number.
 _LABEL_NUMBER = re.compile(r"[\s._]*\d")
+# A special's mark: a word ("OVA", "OAD 01", "SP1", "S01OVA02v2"), a season 0 key, or a half number ("12.5").
+_SPECIAL_MARK = re.compile(
+    r"(?<![a-z])(?:(?:ova|oad|sp|e?special)s?(?:v\d|(?![a-z]))|s00?[\s._-]*e\d)|(?<![\dv.])\d{1,3}\.5(?!\d)",
+    re.IGNORECASE,
+)
 _NAME_NUMBER_BEHIND = re.compile(
     rf"(?<![a-z0-9])(?!{_CODEC}(?:v\d+)?(?=\.|$))(\d{{2,3}}|{_FOUR_DIGIT_NUMBER})(?:v\d+)?(?=\.|$)", re.IGNORECASE
 )
@@ -424,6 +429,12 @@ def is_extras_name(name: str, shielded: frozenset[str]) -> bool:
     tag = _GROUP_TAG.match(name)
     body = name if tag is None or _EXTRAS_WORD.match(tag.group(1).casefold()) is not None else name[tag.end() :]
     return any(word not in shielded and _EXTRAS_WORD.match(word) is not None for word in _raw_words(body))
+
+
+def marked_special(name: str) -> bool:
+    """Whether a file name carries a special's mark, such as "OVA", "SP1", "S00E01" or "12.5"."""
+
+    return _SPECIAL_MARK.search(name) is not None
 
 
 def is_consecutive(numbers: Sequence[int]) -> bool:

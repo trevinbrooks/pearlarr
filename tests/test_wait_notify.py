@@ -17,10 +17,11 @@ import respx
 from seadex import EntryRecord, Tag, Tracker
 
 from pearlarr.config import Arr
+from pearlarr.coverage import coverage_keys
 from pearlarr.discord import COLOR_DEFERRED, COLOR_FAILED, COLOR_GRAB, COLOR_SUCCESS, DiscordEmbed, EmbedField
 from pearlarr.notify import GrabNotice, Notifier
 from pearlarr.output import Severity
-from pearlarr.releases import SeadexDict
+from pearlarr.releases import EpisodeKey, SeadexDict
 from pearlarr.torrent_service import AddStatus, GrabResult
 from pearlarr.wait_types import Outcome
 from pearlarr.wait_view import WaitOutcomeRow, WaitResult
@@ -253,12 +254,14 @@ def test_push_wait_summary_says_a_gone_download_has_its_title_checked_again(disc
     [
         pytest.param(
             Outcome.NOTHING_PLACED,
-            "Demo Batch - no file was placed on an episode; import by hand in Sonarr\n`Part_1.mkv`\n`Part_2.mkv`",
+            "Demo Batch - S01 E01-E02 are still missing in Sonarr.\n"
+            "No file was placed on an episode; import by hand in Sonarr:\n`Part_1.mkv`\n`Part_2.mkv`",
             id="nothing-placed",
         ),
         pytest.param(
             Outcome.PARTIAL,
-            "Demo Batch - imported in part; files left for hand import in Sonarr\n`Part_1.mkv`\n`Part_2.mkv`",
+            "Demo Batch - S01 E01-E02 are still missing in Sonarr.\n"
+            "Imported in part; files left for hand import in Sonarr:\n`Part_1.mkv`\n`Part_2.mkv`",
             id="partial",
         ),
     ],
@@ -267,12 +270,42 @@ def test_push_wait_summary_lists_the_files_left_for_hand_import_under_their_row(
     discord: respx.Route, outcome: Outcome, value: str
 ) -> None:
     # One backticked line per name: Discord strips leading whitespace and reads `_` as markdown.
-    left = files_left_for_hand_import("Part_1.mkv", "Part_2.mkv")
+    left = files_left_for_hand_import("Part_1.mkv", "Part_2.mkv", missing=(EpisodeKey(1, 1), EpisodeKey(1, 2)))
     row = WaitOutcomeRow("Demo Batch", outcome, left_for_hand_import=left)
 
     assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult((row,), elapsed_s=15)) is True
     [field] = _embed_posted(discord).fields
     assert field == EmbedField(name="Left for the next run (1)", value=value)
+
+
+def test_push_wait_summary_lists_the_files_marked_as_specials_first_when_only_specials_are_missing(
+    discord: respx.Route,
+) -> None:
+    left = files_left_for_hand_import(
+        "[Asakura] Tensei Shitara Slime Datta Ken Season 1 01 [BDRip].mkv",
+        "[Asakura] Tensei Shitara Slime Datta Ken Season 1 02 [BDRip].mkv",
+        "[Asakura] Tensei Shitara Slime Datta Ken Season 1 OAD 01 [BDRip].mkv",
+        "[Asakura] Tensei Shitara Slime Datta Ken Season 1 OAD 02 [BDRip].mkv",
+        missing=(EpisodeKey(0, 2), EpisodeKey(0, 3)),
+    )
+    row = WaitOutcomeRow(
+        "That Time I Got Reincarnated as a Slime OAD · Asakura",
+        Outcome.NOTHING_PLACED,
+        ("S00 E02-E03",),
+        left_for_hand_import=left,
+    )
+
+    assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult((row,), elapsed_s=15)) is True
+    [field] = _embed_posted(discord).fields
+    assert field.value == (
+        "That Time I Got Reincarnated as a Slime OAD · Asakura · S00 E02-E03"
+        " - S00 E02-E03 are still missing in Sonarr.\n"
+        "No file was placed on an episode; import by hand in Sonarr:\n"
+        "`[Asakura] Tensei Shitara Slime Datta Ken Season 1 OAD 01 [BDRip].mkv`\n"
+        "`[Asakura] Tensei Shitara Slime Datta Ken Season 1 OAD 02 [BDRip].mkv`\n"
+        "`[Asakura] Tensei Shitara Slime Datta Ken Season 1 01 [BDRip].mkv`\n"
+        "`[Asakura] Tensei Shitara Slime Datta Ken Season 1 02 [BDRip].mkv`"
+    )
 
 
 def test_push_wait_summary_says_why_order_only_files_are_left_for_hand_import(discord: respx.Route) -> None:
@@ -291,15 +324,17 @@ def test_push_wait_summary_says_why_order_only_files_are_left_for_hand_import(di
     )
 
 
-def _nothing_placed(name: str, coverage: str, file: str) -> WaitOutcomeRow:
+def _nothing_placed(name: str, coverage: str, file: str, *, missing: str | None = None) -> WaitOutcomeRow:
     """A one-file torrent of `name` whose file no episode took, so it is left for a hand import.
 
-    With nothing placed, its claim covers every episode the title is checked against.
+    With nothing placed, its claim covers every episode the title is checked against. None of them has a file
+    unless `missing` says which don't.
     """
 
-    return WaitOutcomeRow(
-        name, Outcome.NOTHING_PLACED, (coverage,), left_for_hand_import=files_left_for_hand_import(file)
-    )
+    keys = coverage_keys(missing or coverage)
+    assert keys is not None
+    left = files_left_for_hand_import(file, missing=keys)
+    return WaitOutcomeRow(name, Outcome.NOTHING_PLACED, (coverage,), left_for_hand_import=left)
 
 
 def test_push_wait_summary_says_a_releases_torrents_once_with_their_files_in_order(discord: respx.Route) -> None:
@@ -328,7 +363,8 @@ def test_push_wait_summary_says_a_releases_torrents_once_with_their_files_in_ord
         EmbedField(
             "Left for the next run (11)",
             "Though I Am an Inept Villainess · Chihiro · S01 E01-E11 · 11 torrents"
-            " - no file was placed on an episode; import by hand in Sonarr\n"
+            " - S01 E01-E11 are still missing in Sonarr.\n"
+            "No file was placed on an episode; import by hand in Sonarr:\n"
             "`[Chihiro] Futsutsuka na Akujo dewa Gozaimasu ga- Suuguu Chouso Torikae Den - 01 [1080p HEVC AAC][DC4D7B5D].mkv`\n"
             "`[Chihiro] Futsutsuka na Akujo dewa Gozaimasu ga- Suuguu Chouso Torikae Den - 02 [1080p HEVC AAC][8A41C0E7].mkv`\n"
             "`[Chihiro] Futsutsuka na Akujo dewa Gozaimasu ga- Suuguu Chouso Torikae Den - 03 [1080p HEVC AAC][3F92B6D1].mkv`\n"
@@ -460,10 +496,34 @@ def test_push_wait_summary_says_a_releases_torrents_apart_when_their_outcomes_di
     [field] = _embed_posted(discord).fields
     assert field.value == (
         "Boruto: Naruto Next Generations · HorribleSubs · S01 E01-E293 · 2 torrents"
-        " - no file was placed on an episode; import by hand in Sonarr\n"
+        " - S01 E01-E293 are still missing in Sonarr.\n"
+        "No file was placed on an episode; import by hand in Sonarr:\n"
         "`[HorribleSubs] Boruto - Naruto Next Generations - 99 [1080p].mkv`\n"
         "`[HorribleSubs] Boruto - Naruto Next Generations - 100 [1080p].mkv`\n"
         "Boruto: Naruto Next Generations · HorribleSubs · S01 E01-E293 - download timed out; left for the next run"
+    )
+
+
+def test_push_wait_summary_leaves_out_an_episode_the_release_imported_later_in_the_wait(discord: respx.Route) -> None:
+    # A torrent per episode, in the order they finished: 15 left when 12 to 15 had no file, 14 when 12 was in.
+    name = "Sengoku Youko: Senma Konton-hen · Erai-raws"
+    fifteen = "[Erai-raws] Sengoku Youko - Senma Konton-hen - 15 [1080p][Multiple Subtitle][4E30F054].mkv"
+    fourteen = "[Erai-raws] Sengoku Youko - Senma Konton-hen - 14 [1080p][Multiple Subtitle][35EB3627].mkv"
+    rows = (
+        _nothing_placed(name, "S02 E12-E15", fifteen),
+        WaitOutcomeRow(name, Outcome.IMPORTED, ("S02 E12",)),
+        _nothing_placed(name, "S02 E12-E15", fourteen, missing="S02 E13-E15"),
+        WaitOutcomeRow(name, Outcome.IMPORTED, ("S02 E13",)),
+    )
+
+    assert _notifier().push_wait_summary(arr=Arr.SONARR, result=WaitResult(rows, elapsed_s=872)) is True
+    [imported, left] = _embed_posted(discord).fields
+    assert imported.value == "Sengoku Youko: Senma Konton-hen · Erai-raws · S02 E12-E13 · 2 torrents"
+    assert left.value == (
+        "Sengoku Youko: Senma Konton-hen · Erai-raws · S02 E12-E15 · 2 torrents"
+        " - S02 E14-E15 are still missing in Sonarr.\n"
+        "No file was placed on an episode; import by hand in Sonarr:\n"
+        f"`{fourteen}`\n`{fifteen}`"
     )
 
 

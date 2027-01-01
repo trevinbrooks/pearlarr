@@ -93,10 +93,11 @@ def hand_import_names(files: Iterable[HandImportFile], *, sep: str = ": ", quote
     return names
 
 
-def hand_import_sentences(left: LeftForHandImport) -> tuple[str, str]:
-    """A pending import explained by its order, in words.
+def hand_import_sentences(outcome: Outcome, left: LeftForHandImport) -> tuple[str, str]:
+    """A pending import with files left for hand import, in words.
 
-    A sentence per kind of episode still needed, then why its files are left for hand import.
+    A sentence per kind of episode still needed, then why its files are left: the order, when it explains the pending
+    import, else the outcome's detail.
 
     The reason has no closing mark.
     """
@@ -109,7 +110,7 @@ def hand_import_sentences(left: LeftForHandImport) -> tuple[str, str]:
         lead.append(f"{coverage_string(left.untrusted)} has a file in Sonarr, but it isn't from a trusted group.")
     elif left.untrusted:
         lead.append(f"{coverage_string(left.untrusted)} have files in Sonarr, but they aren't from a trusted group.")
-    reason = _order_only_reason(left)
+    reason = _order_only_reason(left) if left.explained_by_order else outcome.detail
     return " ".join(lead), reason[0].upper() + reason[1:]
 
 
@@ -187,7 +188,7 @@ def _hand_import_details(left: LeftForHandImport, features: ConsoleFeatures, sty
     if left.explained_by_order:
         reason = textwrap.wrap(_order_only_reason(left), width=_REASON_WIDTH)
         rows += [_detail("" if row else "reason", text, style) for row, text in enumerate(reason)]
-    names = hand_import_names(left.files, sep="  ")
+    names = hand_import_names(left.likeliest_first, sep="  ")
     rows += [_detail("" if row else "files", name) for row, name in enumerate(names[:_MAX_FILE_ROWS])]
     if len(names) > _MAX_FILE_ROWS:
         rows.append(_detail("", f"{'…' if features.can_unicode else '...'} +{len(names) - _MAX_FILE_ROWS} more"))

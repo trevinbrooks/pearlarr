@@ -260,7 +260,7 @@ def _fields_row_finished(event: RowFinished) -> tuple[Field, ...]:
         fields.append(Field("files", event.files))
     left = event.left_for_hand_import
     if left.explained_by_order:
-        lead, reason = hand_import_sentences(left)
+        lead, reason = hand_import_sentences(event.outcome, left)
         fields.append(Field("detail", f"{lead} {reason}."))
     if left.files:
         fields.append(Field("hand_import_files", "; ".join(hand_import_names(left.files))))

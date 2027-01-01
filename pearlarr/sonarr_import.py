@@ -31,7 +31,6 @@ from .import_files import (
     CandidateFile,
     ImportAction,
     ImportDecision,
-    UnplacedInFolder,
     candidate_files,
     plan_import_files,
     unplaced_in_folder,
@@ -169,24 +168,18 @@ class _ImportContext:
         series_ids = self.pending.series_ids
         return series_ids[0] if len(series_ids) == 1 else None
 
-    def names_in_folder(self, names: tuple[str, ...]) -> tuple[str, ...]:
-        """The folder's spelling of each normalized file name."""
-
-        return tuple(file_name(self.candidates_by_name[name].path) for name in names)
-
     def window_statuses(self, file_map: FileEpisodeMap) -> EpisodeStatuses:
         """The status of each episode of the pending import's windows, against the file `file_map` puts on it."""
 
         return self.snapshot.file_map_statuses(self.pending.window_episode_ids(), file_map)
 
-    def left_for_hand_import(self, unplaced: UnplacedInFolder, still_needed: StillNeeded) -> LeftForHandImport:
-        """The folder's hand-import files by name, with their order-only keys and the window episodes still needed."""
+    def left_for_hand_import(self, names: tuple[str, ...], still_needed: StillNeeded) -> LeftForHandImport:
+        """The files of the normalized `names` as the folder spells them, with the window episodes still needed."""
 
-        names, keys = unplaced.hand_import_files, self.pending.order_only
         return LeftForHandImport(
             files=tuple(
-                HandImportFile(name_in_folder, keys.get(name))
-                for name, name_in_folder in zip(names, self.names_in_folder(names), strict=True)
+                HandImportFile(file_name(self.candidates_by_name[name].path), self.pending.order_only.get(name))
+                for name in names
             ),
             missing=self._episode_keys(still_needed.missing),
             untrusted=self._episode_keys(still_needed.untrusted),
@@ -572,12 +565,15 @@ class ImportExecutor:
         authoritative = joined_file_map(pending.file_episode_map, recovered)
         unplaced = unplaced_in_folder(pending, context.candidates_by_name, authoritative)
         if unplaced.names and not authoritative:
-            if (by_hand := self._all_done_result(context, context.window_statuses(authoritative))) is not None:
+            window = context.window_statuses(authoritative)
+            if (by_hand := self._all_done_result(context, window)) is not None:
                 # A hand import placed what the grab couldn't.
                 result = by_hand
             else:
                 # Nothing to confirm or import, and the same files come back next poll: an outcome, not a wait.
-                result = AttemptResult.nothing_placed(context.names_in_folder(unplaced.when_nothing_placed))
+                result = AttemptResult.nothing_placed(
+                    context.left_for_hand_import(unplaced.when_nothing_placed, window.still_needed())
+                )
         else:
             if unplaced.quiet:
                 # A file the pending import excludes was reported when it was excluded, by its grab or by the
@@ -596,7 +592,7 @@ class ImportExecutor:
                 window = context.window_statuses(authoritative)
                 by_hand = self._all_done_result(context, window)
                 hand_import = AttemptResult.needs_hand_import(
-                    context.left_for_hand_import(unplaced, window.still_needed())
+                    context.left_for_hand_import(unplaced.hand_import_files, window.still_needed())
                 )
                 result = by_hand if by_hand is not None else hand_import
         # History's placements are kept only once they are confirmed, so a row never confirmed is re-derived next

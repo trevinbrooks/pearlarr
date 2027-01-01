@@ -25,7 +25,6 @@ from .wait_types import (
     CleanupEffect,
     DownloadProgress,
     EffectStatus,
-    HandImportFile,
     ImportProgress,
     LeftForHandImport,
     Outcome,
@@ -678,12 +677,6 @@ class _ImportClock:
         return True
 
 
-def _unplaced_as_hand_import_files(result: AttemptResult) -> LeftForHandImport:
-    """The attempt result's unplaced files, as the download's files left for a hand import."""
-
-    return LeftForHandImport(files=tuple(HandImportFile(name) for name in result.unplaced_files))
-
-
 def _timed_out_outcome(result: AttemptResult) -> Outcome:
     """The truthful label for a row finishing with no pause to stop its clock (the deadline, or the pause cap)."""
 
@@ -966,12 +959,10 @@ class WaitPass:
             clock.pause(now_ts, result.pause_reason)
         if result.all_done:
             self._finish_row(Outcome.IMPORTED, row, _FinishDetail(files=result.file_map_episode_count or None))
-        elif result.unplaced_files:
+        elif result.unplaced.files:
             # Nothing to wait for: the deadline would only repeat the answer. Left for a hand import, reported again
             # next run.
-            self._finish_row(
-                Outcome.NOTHING_PLACED, row, _FinishDetail(left_for_hand_import=_unplaced_as_hand_import_files(result))
-            )
+            self._finish_row(Outcome.NOTHING_PLACED, row, _FinishDetail(left_for_hand_import=result.unplaced))
         elif result.left_for_hand_import.files:
             # The placed files are in and the rest wait on a hand import: left, reported again next run.
             self._finish_row(Outcome.PARTIAL, row, _FinishDetail(left_for_hand_import=result.left_for_hand_import))

@@ -250,7 +250,7 @@ def test_an_order_only_pending_import_leads_with_its_still_needed_episodes(
     left: LeftForHandImport, note: str, lead: str
 ) -> None:
     assert row_finished_note(_row_finished(Outcome.PARTIAL, left_for_hand_import=left)) == note
-    assert hand_import_sentences(left)[0] == lead
+    assert hand_import_sentences(Outcome.PARTIAL, left)[0] == lead
 
 
 def test_a_lone_order_only_file_reads_in_the_singular() -> None:
@@ -258,7 +258,7 @@ def test_a_lone_order_only_file_reads_in_the_singular() -> None:
     left = LeftForHandImport(
         files=(HandImportFile(name, OrderOnlyKey("dvd", EpisodeKey(7, 1))),), missing=(EpisodeKey(4, 1),)
     )
-    assert hand_import_sentences(left)[1] == (
+    assert hand_import_sentences(Outcome.PARTIAL, left)[1] == (
         "This torrent is numbered by the DVD order, and 1 of its files is one of the DVD episodes "
         "that aren't in Sonarr's list, so Pearlarr can't tell where it belongs"
     )
@@ -269,8 +269,10 @@ def test_files_keyed_by_two_orders_name_both_orders() -> None:
         HandImportFile("a.mkv", OrderOnlyKey("dvd", EpisodeKey(7, 1))),
         HandImportFile("b.mkv", OrderOnlyKey("altdvd", EpisodeKey(3, 1))),
     )
-    reason = hand_import_sentences(LeftForHandImport(files=files, missing=(EpisodeKey(4, 1),)))[1]
-    assert reason.startswith("This torrent is numbered by the DVD and alternate DVD orders, and 2 of its files are")
+    left = LeftForHandImport(files=files, missing=(EpisodeKey(4, 1),))
+    assert hand_import_sentences(Outcome.PARTIAL, left)[1].startswith(
+        "This torrent is numbered by the DVD and alternate DVD orders, and 2 of its files are"
+    )
 
 
 def test_an_order_only_row_says_why_then_lists_each_file_behind_its_key() -> None:
@@ -336,6 +338,29 @@ def test_a_row_left_for_hand_import_names_five_files_and_counts_the_rest(count: 
     lines = row_finished_lines(event, detect_features(None))
 
     assert [line.message for line in lines[1:]] == rows
+
+
+@pytest.mark.parametrize(
+    ("missing", "first"),
+    [
+        pytest.param((EpisodeKey(0, 2), EpisodeKey(0, 3)), ["OAD 01", "OAD 02", "01", "02", "03"], id="specials"),
+        pytest.param((EpisodeKey(1, 1), EpisodeKey(0, 2)), ["01", "02", "03", "04", "05"], id="a-season-too"),
+    ],
+)
+def test_files_marked_as_specials_come_first_when_a_row_needs_nothing_but_specials(
+    missing: tuple[EpisodeKey, ...], first: list[str]
+) -> None:
+    # A season pack with its OADs beside it, in SeaDex's order.
+    numbers = [*(f"{n:02d}" for n in range(1, 25)), "OAD 01", "OAD 02"]
+    left = files_left_for_hand_import(
+        *(f"[Asakura] Tensei Shitara Slime Datta Ken Season 1 {number} [BDRip].mkv" for number in numbers),
+        missing=missing,
+    )
+
+    lines = row_finished_lines(_row_finished(Outcome.NOTHING_PLACED, left_for_hand_import=left), detect_features(None))
+
+    shown = [f"[Asakura] Tensei Shitara Slime Datta Ken Season 1 {number} [BDRip].mkv" for number in first]
+    assert [line.message.removeprefix("    files").strip() for line in lines[1:]] == [*shown, "... +21 more"]
 
 
 def test_a_mixed_pending_import_keeps_its_count_and_keys_the_order_only_file() -> None:

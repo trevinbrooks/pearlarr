@@ -1,10 +1,12 @@
 """The wait pass's enums and result types: the wait mode, outcomes and states, the attempt result, download progress."""
 
 import math
-from dataclasses import dataclass
+from collections.abc import Collection
+from dataclasses import dataclass, replace
 from enum import Enum, StrEnum, auto
 
 from .boundary import coerce_int
+from .file_names import marked_special
 from .pending_import import PendingImport
 from .releases import EpisodeKey, OrderOnlyKey
 
@@ -173,6 +175,24 @@ class LeftForHandImport:
         return tuple(file.name for file in self.files)
 
     @property
+    def likeliest_first(self) -> tuple[HandImportFile, ...]:
+        """The files, those marked as specials first when only specials are still needed."""
+
+        needed = (*self.missing, *self.untrusted)
+        if not needed or any(key.season != 0 for key in needed):
+            return self.files
+        return tuple(sorted(self.files, key=lambda file: not marked_special(file.name)))
+
+    def without(self, filled: Collection[EpisodeKey]) -> "LeftForHandImport":
+        """The same files, with the episodes in `filled` no longer needed."""
+
+        return replace(
+            self,
+            missing=tuple(key for key in self.missing if key not in filled),
+            untrusted=tuple(key for key in self.untrusted if key not in filled),
+        )
+
+    @property
     def explained_by_order(self) -> bool:
         """Whether the order explains the pending import: files, each with an order-only key, and a needed episode."""
 
@@ -219,9 +239,9 @@ class AttemptResult:
     followed: bool = False
     """Whether an id of `pending` moved when the attempt followed it."""
 
-    unplaced_files: tuple[str, ...] = ()
+    unplaced: LeftForHandImport = NO_HAND_IMPORT_FILES
     """The unplaced files in the download's folder (one per distinct file name), when that is all the poll
-    found. Non-empty only from `nothing_placed()`: `all_done` and `command_issued` False, `pause_reason` NONE."""
+    found. It has files only from `nothing_placed()`: `all_done` and `command_issued` False, `pause_reason` NONE."""
 
     left_for_hand_import: LeftForHandImport = NO_HAND_IMPORT_FILES
     """The files in the download's folder the grab left for a hand import (`PendingImport.hand_import_files`), once
@@ -247,10 +267,10 @@ class AttemptResult:
         return cls(all_done=False, command_issued=command_issued, pause_reason=pause_reason)
 
     @classmethod
-    def nothing_placed(cls, names: tuple[str, ...]) -> "AttemptResult":
+    def nothing_placed(cls, unplaced: LeftForHandImport) -> "AttemptResult":
         """Nothing to import or confirm: no file in the folder is placed on an episode."""
 
-        return cls(all_done=False, command_issued=False, unplaced_files=names)
+        return cls(all_done=False, command_issued=False, unplaced=unplaced)
 
     @classmethod
     def needs_hand_import(cls, left: LeftForHandImport) -> "AttemptResult":
