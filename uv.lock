@@ -879,7 +879,7 @@ wheels = [
 
 [[package]]
 name = "pearlarr"
-version = "1.6.3"
+version = "1.6.4"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },

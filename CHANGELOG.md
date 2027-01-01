@@ -7,6 +7,8 @@ Pearlarr is a fork of [bbtufty/seadexarr](https://github.com/bbtufty/seadexarr).
 
 ## [Unreleased]
 
+## [1.6.4] - 2027-01-01
+
 ### Fixed
 
 - The Discord wait summary says which episodes are still missing when a torrent leaves files for a hand import. When only specials are missing, the files marked as specials ("OVA", "OAD", "SP1", "S00E01", "12.5") are listed first, there and in the console. Before, files went by name alone, so a long season pack's specials could be the ones counted as "+15 more files".
