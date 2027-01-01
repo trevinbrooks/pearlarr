@@ -9,6 +9,7 @@ Pearlarr is a fork of [bbtufty/seadexarr](https://github.com/bbtufty/seadexarr).
 
 ### Fixed
 
+- The Discord wait summary says which episodes are still missing when a torrent leaves files for a hand import. When only specials are missing, the files marked as specials ("OVA", "OAD", "SP1", "S00E01", "12.5") are listed first, there and in the console. Before, files went by name alone, so a long season pack's specials could be the ones counted as "+15 more files".
 - The Discord wait summary says a title's torrents from one group that ended the same way on one line, over the episodes they cover together, such as `S01 E01-E11 · 11 torrents`. Before, each torrent that covered its own episodes had its own line.
 - A Sonarr or Radarr that writes no history for about a month no longer has every run check every cached title again. Before, once its newest history record was about 29 days old, each run said "history gap - checking every title again" and did, until the arr wrote its next history record, though no run had been missed. A real gap, about a month without a full run or a cache restored from that far back, still has the next run check every title once. An arr already in that state is checked once more by the first run after upgrading.
 

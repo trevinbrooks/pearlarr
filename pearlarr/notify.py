@@ -7,6 +7,7 @@ With none, every push is a no-op.
 """
 
 import time
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import NamedTuple
@@ -80,16 +81,26 @@ def _wait_color(result: WaitResult) -> int:
     return COLOR_SUCCESS
 
 
+def _as_the_wait_ended(rows: Sequence[WaitOutcomeRow]) -> list[WaitOutcomeRow]:
+    """The rows, each still needing only the episodes no other torrent of its release imported.
+
+    A row says what was needed when its torrent finished, and the others can import some of that later in the wait.
+    """
+
+    imported: defaultdict[str, set[EpisodeKey]] = defaultdict(set)
+    for row in rows:
+        if row.outcome.kind is OutcomeKind.IMPORTED and len(row.coverages) == 1:
+            imported[row.name].update(coverage_keys(row.coverages[0]) or ())
+    return [replace(row, left_for_hand_import=row.left_for_hand_import.without(imported[row.name])) for row in rows]
+
+
 def _says(row: WaitOutcomeRow) -> str:
-    """What a summary row says after its label: nothing for an import, else why it didn't import."""
+    """What a summary row says after its label: nothing for an import, else what is still needed and why."""
 
     if row.outcome.kind is OutcomeKind.IMPORTED:
         return ""
-    left = row.left_for_hand_import
-    if left.explained_by_order:
-        lead, reason = hand_import_sentences(left)
-        return f"{lead}\n{reason}:"
-    return row.outcome.detail
+    still_needed, reason = hand_import_sentences(row.outcome, row.left_for_hand_import)
+    return f"{still_needed}\n{reason}:" if still_needed else row.outcome.detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,11 +153,15 @@ def _wait_entries(rows: Sequence[WaitOutcomeRow]) -> list[_WaitEntry]:
 
 
 def _file_lines(rows: Sequence[WaitOutcomeRow]) -> tuple[str, ...]:
-    """The files the rows left for a hand import, by name so episode 2 comes before 10, not in finishing order."""
+    """The files the rows left for a hand import, the likeliest first, each part by name so episode 2 is before 10.
+
+    The rows say the same (`_says`), so the first row's episodes still needed are every row's.
+    """
 
     files = sorted((file for row in rows for file in row.left_for_hand_import.files), key=lambda f: natural_key(f.name))
+    left = replace(rows[0].left_for_hand_import, files=tuple(files))
     # Discord strips leading whitespace and reads `_`, `*`, `[` as markdown, so each name goes in backticks.
-    return tuple(hand_import_names(files, quote="`"))
+    return tuple(hand_import_names(left.likeliest_first, quote="`"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,7 +189,7 @@ def _left_out(files: int, torrents: int) -> str:
 
 
 def _section_lines(entries: Sequence[_WaitEntry]) -> list[_Line]:
-    """Each entry's lead, then each of its files. An order's reason stays on its lead's line."""
+    """Each entry's lead, then each of its files. The reason files are left for a hand import stays with its lead."""
 
     lines: list[_Line] = []
     unlisted = sum(entry.torrents for entry in entries)
@@ -512,8 +527,9 @@ class Notifier:
             (OutcomeKind.FAILED, "Failed"),
         )
         fields: list[EmbedField] = []
+        ended = _as_the_wait_ended(result.rows)
         for kind, title in sections:
-            rows = [r for r in result.rows if r.outcome.kind is kind]
+            rows = [r for r in ended if r.outcome.kind is kind]
             if not rows:
                 continue
             name = f"{title} ({len(rows)})"

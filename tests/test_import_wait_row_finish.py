@@ -7,6 +7,7 @@ it as a partial import that stays stored.
 
 from pearlarr.arr_run_state import ArrRunState
 from pearlarr.config import Arr
+from pearlarr.releases import EpisodeKey
 from pearlarr.wait_types import AttemptKind, Outcome, PendingImportState
 from pearlarr.wait_view import WaitResult
 
@@ -35,11 +36,11 @@ from .wait_fakes import (
 class TestUnplacedRowFinish:
     """A result naming unplaced files finishes on the poll that returned it, in either wait mode, and stays stored."""
 
-    _NAMES = ("a.mkv", "b.mkv")
+    _UNPLACED = files_left_for_hand_import("a.mkv", "b.mkv", missing=(EpisodeKey(1, 1), EpisodeKey(1, 2)))
 
     @classmethod
     def _strategy(cls) -> RecordingStrategy:
-        return RecordingStrategy(attempts=[attempt_result(all_done=False, unmatched_files=cls._NAMES)])
+        return RecordingStrategy(attempts=[attempt_result(all_done=False, unplaced=cls._UNPLACED)])
 
     def test_run_deferred_finishes_unplaced_and_keeps_the_pending_import(self) -> None:
         strategy = self._strategy()
@@ -58,10 +59,10 @@ class TestUnplacedRowFinish:
 
         assert result is not None
         assert [(row.outcome, row.left_for_hand_import) for row in result.rows] == [
-            (Outcome.NOTHING_PLACED, files_left_for_hand_import(*self._NAMES))
+            (Outcome.NOTHING_PLACED, self._UNPLACED)
         ]
         assert [call.attempt_kind for call in strategy.import_calls] == [AttemptKind.ORDINARY]
-        assert view.final("h").left_for_hand_import.names == self._NAMES
+        assert view.final("h").left_for_hand_import == self._UNPLACED
         assert run.pending_import_states == {"h": PendingImportState.DOWNLOADED}
         assert stored_awaiting_cleanup(store) == {"h": False}
 
@@ -72,7 +73,7 @@ class TestUnplacedRowFinish:
 
         final = view.final("h")
         assert final.outcome is Outcome.NOTHING_PLACED
-        assert final.left_for_hand_import.names == self._NAMES
+        assert final.left_for_hand_import == self._UNPLACED
         assert final.phase_elapsed_s == 0
         assert [call.attempt_kind for call in strategy.import_calls] == [AttemptKind.ORDINARY]
         assert stored_awaiting_cleanup(store) == {"h": False}

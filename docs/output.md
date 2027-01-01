@@ -455,7 +455,7 @@ A wait pass opened on `total` pending imports. `wait_pass` is `blocking` (waits 
 
 ### `wait_row_finished`
 
-The wait pass finished one row: a pending import got its outcome for this run. `message` is the outcome word. `hand_import_files` names the files left for a hand import, on the `unplaced` and `partial` outcomes. On `partial`, a file numbered by another TVDB order as an episode Sonarr doesn't list is named behind that number, as `DVD S07E01: name`, and when every file is, `detail` says which episodes are still unfilled and why the files are left for a hand import.
+The wait pass finished one row: a pending import got its outcome for this run. `message` is the outcome word. `hand_import_files` names the files left for a hand import, on the `unplaced` and `partial` outcomes. A file numbered by another TVDB order as an episode Sonarr doesn't list is named behind that number, as `DVD S07E01: name`, and when every file is, `detail` says which episodes are still unfilled and why the files are left for a hand import.
 
 ```json
 {

@@ -1469,10 +1469,13 @@ def order_only_hand_import_files(
     return LeftForHandImport(files=files, missing=missing, untrusted=untrusted)
 
 
-def files_left_for_hand_import(*names: str) -> LeftForHandImport:
+def files_left_for_hand_import(
+    *names: str, missing: tuple[EpisodeKey, ...] = (), untrusted: tuple[EpisodeKey, ...] = ()
+) -> LeftForHandImport:
     """Files left for a hand import with no order-only key."""
 
-    return LeftForHandImport(files=tuple(HandImportFile(name) for name in names))
+    files = tuple(HandImportFile(name) for name in names)
+    return LeftForHandImport(files=files, missing=missing, untrusted=untrusted)
 
 
 def attempt_result(
@@ -1484,7 +1487,7 @@ def attempt_result(
     pause_reason: PauseReason = PauseReason.NONE,
     pending: PendingImport | None = None,
     followed: bool = False,
-    unmatched_files: tuple[str, ...] = (),
+    unplaced: LeftForHandImport = NO_HAND_IMPORT_FILES,
     left_for_hand_import: LeftForHandImport = NO_HAND_IMPORT_FILES,
 ) -> AttemptResult:
     """An `AttemptResult` defaulting to the all-done outcome (`all_done`)."""
@@ -1497,7 +1500,7 @@ def attempt_result(
         pause_reason=pause_reason,
         pending=pending,
         followed=followed,
-        unplaced_files=unmatched_files,
+        unplaced=unplaced,
         left_for_hand_import=left_for_hand_import,
     )
 

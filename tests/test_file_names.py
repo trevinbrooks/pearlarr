@@ -5,7 +5,15 @@ from typing import ClassVar
 
 import pytest
 
-from pearlarr.file_names import NumberedName, RangeKey, TitleNameWords, range_key, split_name, split_names
+from pearlarr.file_names import (
+    NumberedName,
+    RangeKey,
+    TitleNameWords,
+    marked_special,
+    range_key,
+    split_name,
+    split_names,
+)
 from pearlarr.pending_import import TitleNames
 
 _NO_TITLES = TitleNameWords.of(TitleNames())
@@ -382,6 +390,28 @@ class TestDecimalTail:
 
         assert member is not None
         assert (member.number, member.version) == (number, 2)
+
+
+@pytest.mark.parametrize(
+    ("name", "marked"),
+    [
+        ("[YURI] So, I Can`t Play H!  OVA [BD 1080p x264 10bit FLAC].mkv", True),
+        ("[Reza] Oreimo - S01OVA02.mkv", True),
+        ("[Underwater] Panty and Stocking with Garterbelt OVAv2 - In Sanitarybox (BD 720p) [C597EC82].mkv", True),
+        ("[Cry] Wotaku ni Koi wa Muzukashii - OAD 01 [BD 1080p FLAC] [062E03D0].mkv", True),
+        ("[A&C] Ladies versus Butlers! Especial 1 [BDrip-1080p] [EBED5AED].mkv", True),
+        ("[Arid] Sound! Euphonium - SP01 [D52851BB].mkv", True),
+        ("[KH] Baka and Test S2 - SP - 06.mkv", True),
+        ("[o7] Fairy Tail - S00E01 (DVD 576p 10-bit AC-3 2.0) [04F0A08F].mkv", True),
+        ("[Pookie] Shiki - 20.5 [BD 1920x1080 x264 FLAC] [ABF3AEB8].mkv", True),
+        ("[Pookie] Shiki - 01 [BD 1920x1080 x264 FLAC] [14C1CF8D].mkv", False),
+        ("[Alexvgz] Yu-Gi-Oh! 5Ds - 113 - Burning Soul! Red Nova Dragon.mkv", False),
+        ("Food.Wars.S04E10.How.to.Build.a.Specialty.1080p.BluRay.Remux.Dual-Audio.FLAC2.0.H.264-CRUCiBLE.mkv", False),
+        ("[JySzE] Naruto Shippuden - 047 [v2.5].mkv", False),
+    ],
+)
+def test_a_special_is_marked_by_a_word_a_season_0_key_or_a_half_number(name: str, marked: bool) -> None:
+    assert marked_special(name) is marked
 
 
 class TestSplitUnderTitleNames:

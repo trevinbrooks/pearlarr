@@ -18,7 +18,7 @@ from pearlarr.releases import EpisodeKey, OrderOnlyKey
 from pearlarr.sonarr_strategy import SonarrStrategy
 from pearlarr.wait_types import AttemptKind, AttemptResult, HandImportFile, LeftForHandImport, PauseReason
 
-from .builders import manual_candidate, pending_import, sonarr_ep
+from .builders import files_left_for_hand_import, manual_candidate, pending_import, sonarr_ep
 from .fakes import FakeSonarrClient, diagnostic_messages, install_recording_hub
 from .sonarr_import_builders import make_sonarr_for_import
 
@@ -141,7 +141,7 @@ class TestUnmatchedAttemptResult:
         first = strat.import_completed(pending, "/d", AttemptKind.ORDINARY)
         second = strat.import_completed(pending, "/d", AttemptKind.ORDINARY)
 
-        assert first.unplaced_files == self._NAMES
+        assert first.unplaced == files_left_for_hand_import(*self._NAMES, missing=(EpisodeKey(1, 1),))
         assert first.all_done is False
         assert first.command_issued is False
         assert first.pause_reason is PauseReason.NONE
@@ -160,20 +160,35 @@ class TestUnmatchedAttemptResult:
     @pytest.mark.parametrize(
         ("excluded", "file_group", "unplaced"),
         [
-            pytest.param(_NAMES, None, _NAMES, id="every-file-excluded-at-the-grab"),
-            pytest.param(_NAMES[1:], None, _NAMES[:1], id="one-file-excluded-at-the-grab"),
-            pytest.param((), "OtherPick", _NAMES, id="another-groups-copy-on-the-window-episode"),
+            pytest.param(
+                _NAMES,
+                None,
+                files_left_for_hand_import(*_NAMES, missing=(EpisodeKey(1, 1),)),
+                id="every-file-excluded-at-the-grab",
+            ),
+            pytest.param(
+                _NAMES[1:],
+                None,
+                files_left_for_hand_import(_NAMES[0], missing=(EpisodeKey(1, 1),)),
+                id="one-file-excluded-at-the-grab",
+            ),
+            pytest.param(
+                (),
+                "OtherPick",
+                files_left_for_hand_import(*_NAMES, untrusted=(EpisodeKey(1, 1),)),
+                id="another-groups-copy-on-the-window-episode",
+            ),
         ],
     )
-    def test_the_unmatched_names_are_the_files_still_to_import_by_hand(
-        self, excluded: tuple[str, ...], file_group: str | None, unplaced: tuple[str, ...]
+    def test_the_unplaced_files_are_the_ones_still_to_import_by_hand_with_the_episode_they_are_for(
+        self, excluded: tuple[str, ...], file_group: str | None, unplaced: LeftForHandImport
     ) -> None:
         pending = self._unplaced_pair(excluded=excluded)
         strat, sonarr = self._strat(file_group=file_group)
 
         result = strat.import_completed(pending, "/d", AttemptKind.ORDINARY)
 
-        assert result.unplaced_files == unplaced
+        assert result.unplaced == unplaced
         assert sonarr.execute_calls == []
 
 

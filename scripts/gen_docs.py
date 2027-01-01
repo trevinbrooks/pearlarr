@@ -713,9 +713,9 @@ EVENT_DESCRIPTIONS: dict[str, str] = {
     "wait_row_finished": "The wait pass finished one row: a pending import got its outcome for this run. "
     "`message` is the outcome word. `hand_import_files` names the files left for a hand import, on the "
     "`unplaced` and `partial` outcomes. "
-    "On `partial`, a file numbered by another TVDB order as an episode Sonarr doesn't list is named behind that "
-    "number, as `DVD S07E01: name`, and when every file is, `detail` says which episodes are still unfilled and "
-    "why the files are left for a hand import.",
+    "A file numbered by another TVDB order as an episode Sonarr doesn't list is named behind that number, as "
+    "`DVD S07E01: name`, and when every file is, `detail` says which episodes are still unfilled and why the files "
+    "are left for a hand import.",
     "wait_finished": "The wait pass closed, with its `imported`, `in_progress`, `left` and `failed` counts.",
     "arr_run_finished": "The per-arr run closed (a boundary event).",
     "next_run_scheduled": "Scheduled mode only: when the next run fires.",
